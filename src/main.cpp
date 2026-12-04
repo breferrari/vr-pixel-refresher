@@ -202,11 +202,12 @@ static const Rgb kBlack{0, 0, 0};
 // LCD image persistence (white, or white alternating with black). The noise,
 // bars and primaries add variety; the grey at the end is for checking progress.
 static const std::vector<Phase> kWash = {
-    {"white", kSolid, {1, 1, 1}, 90}, {"black", kSolid, {0, 0, 0}, 10},
-    {"white", kSolid, {1, 1, 1}, 90}, {"red", kSolid, {1, 0, 0}, 10},
-    {"green", kSolid, {0, 1, 0}, 10}, {"blue", kSolid, {0, 0, 1}, 10},
-    {"noise", kNoise, {1, 1, 1}, 20}, {"bars", kBars, {1, 1, 1}, 20},
-    {"white", kSolid, {1, 1, 1}, 90}, {"grey", kSolid, {0.5f, 0.5f, 0.5f}, 10},
+    {"white", kSolid, {1, 1, 1}, 30}, {"black", kSolid, {0, 0, 0}, 6},
+    {"white", kSolid, {1, 1, 1}, 30}, {"red", kSolid, {1, 0, 0}, 6},
+    {"green", kSolid, {0, 1, 0}, 6},  {"blue", kSolid, {0, 0, 1}, 6},
+    {"white", kSolid, {1, 1, 1}, 30}, {"noise", kNoise, {1, 1, 1}, 12},
+    {"bars", kBars, {1, 1, 1}, 12},   {"white", kSolid, {1, 1, 1}, 30},
+    {"grey", kSolid, {0.5f, 0.5f, 0.5f}, 8},
 };
 static const std::vector<Phase> kNoiseOnly = {{"noise", kNoise, {1, 1, 1}, 3600}};
 static const std::vector<Phase> kWhiteOnly = {{"white", kSolid, {1, 1, 1}, 3600}};
@@ -218,7 +219,7 @@ static const std::vector<Phase> kTest = {
     {"black", kSolid, {0, 0, 0}, 1e9},
 };
 
-static const double kFadeSeconds = 3.0;  // solid colours fade in, never snap
+static const double kFadeSeconds = 2.0;  // solid colours fade in, never snap
 
 static float srgbToLinear(float v) {
     return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
@@ -231,6 +232,10 @@ static float srgbToLinear(float v) {
 // the app closes by itself when the menu is left alone.
 static const uint32_t kMenuW = 1280, kMenuH = 960;
 static const double kMenuIdleSeconds = 180.0;
+// A strip of text shown for a few seconds when a pattern starts, so it is
+// clear that something is running and how to get out.
+static const uint32_t kBannerH = 176;
+static const double kBannerSeconds = 8.0;
 
 enum class Item { Wash30, Wash60, Wash120, Wash240, Test, White60, Brightness, Noise, Quit };
 static const Item kItems[] = {Item::Wash30, Item::Wash60,     Item::Wash120, Item::Wash240, Item::Test,
@@ -289,6 +294,7 @@ struct App {
     size_t phaseIndex = 0;
     double phaseStart = 0;  // seconds on the app clock
     double runStart = 0, runLimit = 0;
+    std::string runTitle;
     double lastReport = 0;
     Rgb fadeFrom = kBlack;
     Rgb lastColor = kBlack;
@@ -312,7 +318,7 @@ struct App {
     void pollEvents();
     void pollActions();
 
-    void startProgram(Program p, double minutes);
+    void startProgram(Program p, double minutes, const std::string& title);
     void stopProgram(const char* why);
     void nextPhase(double t, bool byUser);
     Push currentPush(double t);
@@ -326,6 +332,7 @@ struct App {
     void fillRect(const Target& t, int x, int y, int w, int h);
     void drawText(const Target& t, int x, int y, int scale, const std::string& s);
     void drawMenu();
+    void drawBanner();
 
     void frame();
     void run();
@@ -813,7 +820,8 @@ void App::pollActions() {
 
 // ------------------------------------------------------------ programs
 
-void App::startProgram(Program p, double minutes) {
+void App::startProgram(Program p, double minutes, const std::string& title) {
+    runTitle = title;
     phases.clear();
     switch (p) {
         case Program::Wash:
@@ -903,12 +911,12 @@ std::string App::itemLabel(Item it) const {
 
 void App::activate(Item it) {
     switch (it) {
-        case Item::Wash30: startProgram(Program::Wash, 30); break;
-        case Item::Wash60: startProgram(Program::Wash, 60); break;
-        case Item::Wash120: startProgram(Program::Wash, 120); break;
-        case Item::Wash240: startProgram(Program::Wash, 240); break;
-        case Item::Test: startProgram(Program::Test, 10); break;
-        case Item::White60: startProgram(Program::White, 60); break;
+        case Item::Wash30: startProgram(Program::Wash, 30, "Refresh, 30 minutes"); break;
+        case Item::Wash60: startProgram(Program::Wash, 60, "Refresh, 1 hour"); break;
+        case Item::Wash120: startProgram(Program::Wash, 120, "Refresh, 2 hours"); break;
+        case Item::Wash240: startProgram(Program::Wash, 240, "Refresh, 4 hours"); break;
+        case Item::Test: startProgram(Program::Test, 10, "Test fields"); break;
+        case Item::White60: startProgram(Program::White, 60, "White only, 1 hour"); break;
         case Item::Brightness:
             opt.brightness = opt.brightness > 0.9f ? 0.75f : opt.brightness > 0.6f ? 0.5f
                              : opt.brightness > 0.4f ? 0.25f : 1.0f;
@@ -1041,6 +1049,17 @@ void App::drawMenu() {
     drawText(t, (int)t.width - 64 - 8 * 3 * (int)strlen("v" APP_VERSION), (int)t.height - 56, 3, "v" APP_VERSION);
 }
 
+void App::drawBanner() {
+    const Target& t = menuTarget;
+    pushSolid({0.06f, 0.07f, 0.09f});
+    fillRect(t, 0, 0, t.width, kBannerH);
+    pushSolid({0.62f, 0.64f, 0.68f});
+    drawText(t, 48, 32, 5, runTitle);
+    pushSolid({0.36f, 0.38f, 0.42f});
+    drawText(t, 48, 104, 3, phases.size() > 1 ? "Trigger or A: next pattern      B: back"
+                                             : "B: back");
+}
+
 // ------------------------------------------------------------ frame loop
 
 void App::frame() {
@@ -1091,15 +1110,22 @@ void App::frame() {
         layer.views = projViews.data();
         layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&layer;
 
-        if (inMenu) {
-            draw(menuTarget, [&] { drawMenu(); });
+        bool banner = !inMenu && now() - runStart < kBannerSeconds;
+        if (inMenu || banner) {
+            // The banner uses only the top strip of the menu's image.
+            uint32_t h = inMenu ? menuTarget.height : kBannerH;
+            float width = inMenu ? 1.4f : 1.0f;
+            draw(menuTarget, [&] {
+                if (inMenu) drawMenu();
+                else drawBanner();
+            });
             quad.space = localSpace;
             quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
             quad.subImage.swapchain = menuTarget.handle;
-            quad.subImage.imageRect = {{0, 0}, {(int32_t)menuTarget.width, (int32_t)menuTarget.height}};
+            quad.subImage.imageRect = {{0, 0}, {(int32_t)menuTarget.width, (int32_t)h}};
             quad.pose.orientation.w = 1.0f;
-            quad.pose.position = {0.0f, 0.0f, -1.6f};
-            quad.size = {1.4f, 1.4f * (float)kMenuH / (float)kMenuW};
+            quad.pose.position = {0.0f, inMenu ? 0.0f : -0.25f, -1.6f};
+            quad.size = {width, width * (float)h / (float)menuTarget.width};
             layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&quad;
         }
         frameCount++;
@@ -1115,7 +1141,7 @@ void App::frame() {
 
 void App::run() {
     menuSince = now();
-    if (opt.direct) startProgram(opt.program, opt.minutes);
+    if (opt.direct) startProgram(opt.program, opt.minutes, "Pixel refresh");
     else logf("menu open (closes by itself after %.0f idle seconds)", kMenuIdleSeconds);
 
     double exitAsked = 0;

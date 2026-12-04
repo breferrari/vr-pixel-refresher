@@ -32,7 +32,8 @@ Run the same line again to update. Uninstall: `bash ~/.local/share/vr-pixel-refr
 | Noise step | Leaves the flickering noise step out of the refresh cycle when off |
 
 Controls: **stick or B** moves, **trigger or A** selects. While a pattern runs, trigger or A skips to the next
-pattern and B goes back to the menu. The menu closes the app by itself after three idle minutes.
+pattern and B goes back to the menu. A strip of text shows what is running for the first few seconds.
+The menu closes the app by itself after three idle minutes.
 
 ## What it can and can't do
 
@@ -54,8 +55,9 @@ What display makers and the research say about LCD image persistence:
 - Powering the display off for hours also lets it relax.
 - Random noise comes from stuck-pixel tools such as JScreenFix. No manufacturer recommends it for persistence.
 
-So the default `wash` cycle (6 minutes) is three quarters plain white, with black, the primaries, a little noise and
-drifting bars mixed in, and a grey field at the end of each cycle for checking progress. Expect hours, not minutes.
+So the refresh cycle (about 3 minutes, repeating) is two thirds plain white in 30-second stretches, with short black,
+red, green, blue, noise and drifting-bar steps in between, and a grey field at the end of each cycle for checking
+progress. Expect hours, not minutes.
 
 Sources: [Wikipedia: Image persistence](https://en.wikipedia.org/wiki/Image_persistence),
 [Apple: avoiding image persistence](https://support.apple.com/en-us/HT201786),
