@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(vr-pixel-refresher VERSION 0.1.0 LANGUAGES C CXX)
+project(vr-pixel-refresher VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -39,7 +39,7 @@ foreach(SHADER fullscreen.vert pattern.frag)
 endforeach()
 
 add_executable(vr-pixel-refresher src/main.cpp ${SHADER_INCS})
-target_include_directories(vr-pixel-refresher PRIVATE ${SHADER_OUT})
+target_include_directories(vr-pixel-refresher PRIVATE ${SHADER_OUT} third_party)
 target_compile_definitions(vr-pixel-refresher PRIVATE APP_VERSION="${PROJECT_VERSION}")
 target_compile_options(vr-pixel-refresher PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 target_link_libraries(vr-pixel-refresher PRIVATE OpenXR::openxr_loader Vulkan::Vulkan)

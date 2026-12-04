@@ -3,7 +3,8 @@
 // temporary image retention on LCD panels fade, and to give uniform test
 // fields for checking whether retention is there at all.
 //
-// OpenXR + Vulkan, no window. One full-screen triangle per eye.
+// OpenXR + Vulkan, no window. Everything is drawn with one full-screen
+// triangle and scissor rectangles, including the menu text.
 
 #define XR_USE_GRAPHICS_API_VULKAN
 #include <vulkan/vulkan.h>
@@ -18,10 +19,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "font8x8_basic.h"
 
 static const uint32_t kVertSpv[] =
 #include "fullscreen.vert.inc"
@@ -67,8 +71,23 @@ static PFN_xrCreateVulkanInstanceKHR xrCreateVulkanInstanceKHR = nullptr;
 static PFN_xrGetVulkanGraphicsDevice2KHR xrGetVulkanGraphicsDevice2KHR = nullptr;
 static PFN_xrCreateVulkanDeviceKHR xrCreateVulkanDeviceKHR = nullptr;
 
+// 0 = keep going, 1 = someone asked to quit, 2 = the runtime is done with us
 static volatile std::sig_atomic_t g_quit = 0;
 static void onSignal(int) { g_quit = 1; }
+
+static const char* stateName(XrSessionState s) {
+    switch (s) {
+        case XR_SESSION_STATE_IDLE: return "idle";
+        case XR_SESSION_STATE_READY: return "ready";
+        case XR_SESSION_STATE_SYNCHRONIZED: return "synchronized (not visible)";
+        case XR_SESSION_STATE_VISIBLE: return "visible (no input focus)";
+        case XR_SESSION_STATE_FOCUSED: return "focused";
+        case XR_SESSION_STATE_STOPPING: return "stopping";
+        case XR_SESSION_STATE_LOSS_PENDING: return "loss pending";
+        case XR_SESSION_STATE_EXITING: return "exiting";
+        default: return "unknown";
+    }
+}
 
 // ---------------------------------------------------------------- options
 
@@ -78,18 +97,23 @@ struct Options {
     Program program = Program::Wash;
     double minutes = 30.0;
     float brightness = 1.0f;
+    bool noise = true;
     bool probe = false;
+    bool direct = false;  // a mode was given on the command line: no menu
     bool minutesSet = false;
 };
+
+static const double kMaxMinutes = 1440.0;
 
 static void usage() {
     puts("vr-pixel-refresher " APP_VERSION "\n"
          "\n"
-         "Usage: vr-pixel-refresher [--mode wash|noise|white|test] [--minutes N]\n"
-         "                        [--brightness 0.1-1.0] [--probe]\n"
+         "Usage: vr-pixel-refresher                 open the menu in the headset\n"
+         "       vr-pixel-refresher --mode MODE [--minutes N] [--brightness X] [--no-noise]\n"
+         "       vr-pixel-refresher --probe\n"
          "\n"
          "Modes\n"
-         "  wash   (default) mostly white, with black, colours, noise and bars mixed in\n"
+         "  wash   mostly white, with black, colours, noise and bars mixed in\n"
          "  noise  random on/off subpixels only\n"
          "  white  plain white field\n"
          "  test   uniform fields for spotting retention; trigger steps to the next one\n"
@@ -97,12 +121,16 @@ static void usage() {
          "Options\n"
          "  --minutes N      stop after N minutes (default 30; 10 in test mode; max 1440)\n"
          "  --brightness X   scale the output, 0.1 to 1.0 (default 1.0)\n"
+         "  --no-noise       leave the noise step out of wash\n"
          "  --probe          print what the OpenXR runtime reports and exit (shows nothing)\n"
          "\n"
-         "Controls: trigger / A = next, menu / B = quit. Ctrl+C in the terminal also quits.\n"
+         "Controls\n"
+         "  menu:     stick or B = move, trigger or A = select\n"
+         "  running:  trigger or A = next pattern, B = back (to the menu, or quit with --mode)\n"
+         "  Ctrl+C in the terminal also quits.\n"
          "\n"
-         "Warning: 'noise' flickers at pixel level. Do not use it, or look at it, if you\n"
-         "are sensitive to flicker. The headset does not need to be on your head.");
+         "Warning: the noise pattern flickers at pixel level. Do not use it, or look at it,\n"
+         "if you are sensitive to flicker. The headset does not need to be on your head.");
 }
 
 static Options parseArgs(int argc, char** argv) {
@@ -116,8 +144,13 @@ static Options parseArgs(int argc, char** argv) {
         if (a == "--help" || a == "-h") {
             usage();
             exit(0);
+        } else if (a == "--version") {
+            puts(APP_VERSION);
+            exit(0);
         } else if (a == "--probe") {
             o.probe = true;
+        } else if (a == "--no-noise") {
+            o.noise = false;
         } else if (a == "--mode") {
             std::string m = value();
             if (m == "wash") o.program = Program::Wash;
@@ -125,8 +158,9 @@ static Options parseArgs(int argc, char** argv) {
             else if (m == "white") o.program = Program::White;
             else if (m == "test") o.program = Program::Test;
             else fail("unknown mode: " + m);
+            o.direct = true;
         } else if (a == "--minutes") {
-            o.minutes = std::clamp(atof(value().c_str()), 0.05, 1440.0);
+            o.minutes = std::clamp(atof(value().c_str()), 0.05, kMaxMinutes);
             o.minutesSet = true;
         } else if (a == "--brightness") {
             o.brightness = std::clamp((float)atof(value().c_str()), 0.1f, 1.0f);
@@ -162,7 +196,7 @@ struct Phase {
     double seconds;
 };
 
-static const Rgb kBlack{0, 0, 0}, kWhite{1, 1, 1};
+static const Rgb kBlack{0, 0, 0};
 
 // Weighted towards plain white, which is what display makers recommend for
 // LCD image persistence (white, or white alternating with black). The noise,
@@ -190,12 +224,24 @@ static float srgbToLinear(float v) {
     return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
 }
 
+// ---------------------------------------------------------------- menu
+
+// The menu is a flat panel floating in front of the user. It is a static
+// image, which is the very thing this tool exists to undo, so it is dim and
+// the app closes by itself when the menu is left alone.
+static const uint32_t kMenuW = 1280, kMenuH = 960;
+static const double kMenuIdleSeconds = 180.0;
+
+enum class Item { Wash30, Wash60, Wash120, Wash240, Test, White60, Brightness, Noise, Quit };
+static const Item kItems[] = {Item::Wash30, Item::Wash60,     Item::Wash120, Item::Wash240, Item::Test,
+                              Item::White60, Item::Brightness, Item::Noise,   Item::Quit};
+static const int kItemCount = (int)(sizeof(kItems) / sizeof(kItems[0]));
+
 // ---------------------------------------------------------------- app
 
-struct EyeSwapchain {
+struct Target {  // a swapchain we draw into
     XrSwapchain handle = XR_NULL_HANDLE;
     uint32_t width = 0, height = 0;
-    std::vector<VkImage> images;
     std::vector<VkImageView> views;
     std::vector<VkFramebuffer> framebuffers;
 };
@@ -206,13 +252,14 @@ struct App {
     XrInstance instance = XR_NULL_HANDLE;
     XrSystemId systemId = XR_NULL_SYSTEM_ID;
     XrSession session = XR_NULL_HANDLE;
-    XrSpace viewSpace = XR_NULL_HANDLE;
+    XrSpace viewSpace = XR_NULL_HANDLE, localSpace = XR_NULL_HANDLE;
     XrSessionState state = XR_SESSION_STATE_UNKNOWN;
-    bool running = false;
+    bool running = false;        // the session is running
     bool exitRequested = false;
 
     XrActionSet actionSet = XR_NULL_HANDLE;
-    XrAction nextAction = XR_NULL_HANDLE, quitAction = XR_NULL_HANDLE;
+    XrAction selectAction = XR_NULL_HANDLE, backAction = XR_NULL_HANDLE, moveAction = XR_NULL_HANDLE;
+    int stickLatch = 0;  // -1, 0, +1: where the stick was last time, for edge detection
 
     VkInstance vkInstance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -229,37 +276,63 @@ struct App {
     bool srgbFormat = false;
 
     std::vector<XrViewConfigurationView> viewConfigs;
-    std::vector<EyeSwapchain> eyes;
+    std::vector<Target> eyes;
+    Target menuTarget;
+
+    // what is on screen
+    bool inMenu = true;
+    int menuIndex = 0;
+    double menuSince = 0;  // last time the user did something in the menu
 
     // pattern state
-    const std::vector<Phase>* phases = &kWash;
+    std::vector<Phase> phases;
     size_t phaseIndex = 0;
     double phaseStart = 0;  // seconds on the app clock
+    double runStart = 0, runLimit = 0;
+    double lastReport = 0;
     Rgb fadeFrom = kBlack;
     Rgb lastColor = kBlack;
     int32_t frameCount = 0;
-    std::chrono::steady_clock::time_point t0;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
 
     double now() const {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
+    float encode(float v) const { return srgbFormat ? srgbToLinear(v) : v; }
 
     void createInstance();
     void probe();
     void createVulkan();
     void createSession();
     void createActions();
+    Target createTarget(uint32_t width, uint32_t height);
     void createSwapchains();
     void createPipeline();
+    void logProfiles();
     void pollEvents();
     void pollActions();
+
+    void startProgram(Program p, double minutes);
+    void stopProgram(const char* why);
     void nextPhase(double t, bool byUser);
     Push currentPush(double t);
-    void renderEye(EyeSwapchain& eye, const Push& push);
+
+    std::string itemLabel(Item it) const;
+    void activate(Item it);
+    void moveMenu(int delta);
+
+    void draw(Target& target, const std::function<void()>& body);
+    void pushSolid(Rgb c);
+    void fillRect(const Target& t, int x, int y, int w, int h);
+    void drawText(const Target& t, int x, int y, int scale, const std::string& s);
+    void drawMenu();
+
     void frame();
     void run();
     void destroy();
 };
+
+// ------------------------------------------------------------ setup
 
 void App::createInstance() {
     uint32_t n = 0;
@@ -400,18 +473,19 @@ void App::createVulkan() {
 void App::createActions() {
     XrActionSetCreateInfo asci{XR_TYPE_ACTION_SET_CREATE_INFO};
     strcpy(asci.actionSetName, "main");
-    strcpy(asci.localizedActionSetName, "Pixel refresh");
+    strcpy(asci.localizedActionSetName, "Pixel refresher");
     XR(xrCreateActionSet(instance, &asci, &actionSet));
 
-    auto makeAction = [&](const char* name, const char* label, XrAction* out) {
+    auto makeAction = [&](const char* name, const char* label, XrActionType type, XrAction* out) {
         XrActionCreateInfo aci{XR_TYPE_ACTION_CREATE_INFO};
-        aci.actionType = XR_ACTION_TYPE_BOOLEAN_INPUT;
+        aci.actionType = type;
         strcpy(aci.actionName, name);
         strcpy(aci.localizedActionName, label);
         XR(xrCreateAction(actionSet, &aci, out));
     };
-    makeAction("next", "Next pattern", &nextAction);
-    makeAction("quit", "Quit", &quitAction);
+    makeAction("select", "Select / next pattern", XR_ACTION_TYPE_BOOLEAN_INPUT, &selectAction);
+    makeAction("back", "Move down / back to menu", XR_ACTION_TYPE_BOOLEAN_INPUT, &backAction);
+    makeAction("move", "Move up and down", XR_ACTION_TYPE_FLOAT_INPUT, &moveAction);
 
     auto path = [&](const char* s) {
         XrPath p = XR_NULL_PATH;
@@ -420,25 +494,29 @@ void App::createActions() {
     };
     struct Binding {
         const char* profile;
-        std::vector<const char*> next, quit;
+        std::vector<const char*> select, back, move;
     };
     const std::vector<Binding> bindings = {
         {"/interaction_profiles/khr/simple_controller",
          {"/user/hand/left/input/select/click", "/user/hand/right/input/select/click"},
-         {"/user/hand/left/input/menu/click", "/user/hand/right/input/menu/click"}},
+         {"/user/hand/left/input/menu/click", "/user/hand/right/input/menu/click"},
+         {}},
         {"/interaction_profiles/valve/index_controller",
          {"/user/hand/left/input/trigger/click", "/user/hand/right/input/trigger/click",
           "/user/hand/left/input/a/click", "/user/hand/right/input/a/click"},
-         {"/user/hand/left/input/b/click", "/user/hand/right/input/b/click"}},
+         {"/user/hand/left/input/b/click", "/user/hand/right/input/b/click"},
+         {"/user/hand/left/input/thumbstick/y", "/user/hand/right/input/thumbstick/y"}},
         {"/interaction_profiles/oculus/touch_controller",
          {"/user/hand/left/input/trigger/value", "/user/hand/right/input/trigger/value",
           "/user/hand/right/input/a/click", "/user/hand/left/input/x/click"},
-         {"/user/hand/right/input/b/click", "/user/hand/left/input/y/click", "/user/hand/left/input/menu/click"}},
+         {"/user/hand/right/input/b/click", "/user/hand/left/input/y/click", "/user/hand/left/input/menu/click"},
+         {"/user/hand/left/input/thumbstick/y", "/user/hand/right/input/thumbstick/y"}},
     };
     for (auto& b : bindings) {
         std::vector<XrActionSuggestedBinding> list;
-        for (auto p : b.next) list.push_back({nextAction, path(p)});
-        for (auto p : b.quit) list.push_back({quitAction, path(p)});
+        for (auto p : b.select) list.push_back({selectAction, path(p)});
+        for (auto p : b.back) list.push_back({backAction, path(p)});
+        for (auto p : b.move) list.push_back({moveAction, path(p)});
         XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
         sb.interactionProfile = path(b.profile);
         sb.suggestedBindings = list.data();
@@ -465,12 +543,60 @@ void App::createSession() {
     attach.actionSets = &actionSet;
     XR(xrAttachSessionActionSets(session, &attach));
 
-    // Head-locked space: the image is glued to the display, so the compositor
-    // has nothing to reproject and no black edges appear when the head moves.
+    // Head-locked space for the colour field: the image is glued to the
+    // display, so the compositor has nothing to reproject and no black edges
+    // appear when the head moves. The menu lives in the room instead.
     XrReferenceSpaceCreateInfo rsci{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
-    rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
     rsci.poseInReferenceSpace.orientation.w = 1.0f;
+    rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
     XR(xrCreateReferenceSpace(session, &rsci, &viewSpace));
+    rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    XR(xrCreateReferenceSpace(session, &rsci, &localSpace));
+}
+
+Target App::createTarget(uint32_t width, uint32_t height) {
+    Target t;
+    t.width = width;
+    t.height = height;
+
+    XrSwapchainCreateInfo sci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    sci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    sci.format = format;
+    sci.sampleCount = 1;
+    sci.width = width;
+    sci.height = height;
+    sci.faceCount = 1;
+    sci.arraySize = 1;
+    sci.mipCount = 1;
+    XR(xrCreateSwapchain(session, &sci, &t.handle));
+
+    uint32_t n = 0;
+    XR(xrEnumerateSwapchainImages(t.handle, 0, &n, nullptr));
+    std::vector<XrSwapchainImageVulkan2KHR> imgs(n, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR});
+    XR(xrEnumerateSwapchainImages(t.handle, n, &n, (XrSwapchainImageBaseHeader*)imgs.data()));
+
+    for (auto& img : imgs) {
+        VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        ivci.image = img.image;
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = format;
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageView view;
+        VK(vkCreateImageView(device, &ivci, nullptr, &view));
+        t.views.push_back(view);
+
+        VkFramebufferCreateInfo fbci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fbci.renderPass = renderPass;
+        fbci.attachmentCount = 1;
+        fbci.pAttachments = &view;
+        fbci.width = width;
+        fbci.height = height;
+        fbci.layers = 1;
+        VkFramebuffer fb;
+        VK(vkCreateFramebuffer(device, &fbci, nullptr, &fb));
+        t.framebuffers.push_back(fb);
+    }
+    return t;
 }
 
 void App::createSwapchains() {
@@ -494,7 +620,7 @@ void App::createSwapchains() {
     VkAttachmentDescription att{};
     att.format = format;
     att.samples = VK_SAMPLE_COUNT_1_BIT;
-    att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // the triangle covers every pixel
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // every draw starts by covering all pixels
     att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -512,51 +638,12 @@ void App::createSwapchains() {
     rpci.pSubpasses = &sub;
     VK(vkCreateRenderPass(device, &rpci, nullptr, &renderPass));
 
-    eyes.resize(viewConfigs.size());
-    for (size_t i = 0; i < eyes.size(); i++) {
-        EyeSwapchain& eye = eyes[i];
-        eye.width = viewConfigs[i].recommendedImageRectWidth;
-        eye.height = viewConfigs[i].recommendedImageRectHeight;
-
-        XrSwapchainCreateInfo sci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-        sci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
-        sci.format = format;
-        sci.sampleCount = 1;
-        sci.width = eye.width;
-        sci.height = eye.height;
-        sci.faceCount = 1;
-        sci.arraySize = 1;
-        sci.mipCount = 1;
-        XR(xrCreateSwapchain(session, &sci, &eye.handle));
-
-        XR(xrEnumerateSwapchainImages(eye.handle, 0, &n, nullptr));
-        std::vector<XrSwapchainImageVulkan2KHR> imgs(n, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR});
-        XR(xrEnumerateSwapchainImages(eye.handle, n, &n, (XrSwapchainImageBaseHeader*)imgs.data()));
-
-        for (auto& img : imgs) {
-            eye.images.push_back(img.image);
-            VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-            ivci.image = img.image;
-            ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            ivci.format = format;
-            ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            VkImageView view;
-            VK(vkCreateImageView(device, &ivci, nullptr, &view));
-            eye.views.push_back(view);
-
-            VkFramebufferCreateInfo fbci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-            fbci.renderPass = renderPass;
-            fbci.attachmentCount = 1;
-            fbci.pAttachments = &view;
-            fbci.width = eye.width;
-            fbci.height = eye.height;
-            fbci.layers = 1;
-            VkFramebuffer fb;
-            VK(vkCreateFramebuffer(device, &fbci, nullptr, &fb));
-            eye.framebuffers.push_back(fb);
-        }
-        logf("eye %zu: swapchain %ux%u, %zu images", i, eye.width, eye.height, eye.images.size());
+    for (size_t i = 0; i < viewConfigs.size(); i++) {
+        eyes.push_back(
+            createTarget(viewConfigs[i].recommendedImageRectWidth, viewConfigs[i].recommendedImageRectHeight));
+        logf("eye %zu: swapchain %ux%u, %zu images", i, eyes[i].width, eyes[i].height, eyes[i].views.size());
     }
+    menuTarget = createTarget(kMenuW, kMenuH);
 }
 
 void App::createPipeline() {
@@ -627,37 +714,47 @@ void App::createPipeline() {
     vkDestroyShaderModule(device, frag, nullptr);
 }
 
+// ------------------------------------------------------------ events, input
+
+void App::logProfiles() {
+    for (const char* hand : {"/user/hand/left", "/user/hand/right"}) {
+        XrPath top = XR_NULL_PATH;
+        if (XR_FAILED(xrStringToPath(instance, hand, &top))) continue;
+        XrInteractionProfileState ps{XR_TYPE_INTERACTION_PROFILE_STATE};
+        if (XR_FAILED(xrGetCurrentInteractionProfile(session, top, &ps))) continue;
+        char buf[XR_MAX_PATH_LENGTH] = "none";
+        uint32_t n = 0;
+        if (ps.interactionProfile != XR_NULL_PATH)
+            xrPathToString(instance, ps.interactionProfile, sizeof(buf), &n, buf);
+        logf("controller %s: %s", hand, buf);
+    }
+}
+
 void App::pollEvents() {
     XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
     while (xrPollEvent(instance, &ev) == XR_SUCCESS) {
         if (ev.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             auto* e = (XrEventDataSessionStateChanged*)&ev;
             state = e->state;
+            logf("session: %s", stateName(state));
             if (state == XR_SESSION_STATE_READY) {
                 XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
                 bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                 XR(xrBeginSession(session, &bi));
                 running = true;
-                logf("session started");
             } else if (state == XR_SESSION_STATE_STOPPING) {
                 XR(xrEndSession(session));
                 running = false;
-                logf("session stopped");
             } else if (state == XR_SESSION_STATE_EXITING || state == XR_SESSION_STATE_LOSS_PENDING) {
                 g_quit = 2;
             }
+        } else if (ev.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
+            logProfiles();
         } else if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
             g_quit = 2;
         }
         ev = {XR_TYPE_EVENT_DATA_BUFFER};
     }
-}
-
-void App::nextPhase(double t, bool byUser) {
-    fadeFrom = lastColor;
-    phaseIndex = (phaseIndex + 1) % phases->size();
-    phaseStart = t;
-    logf("%s: %s", byUser ? "next" : "pattern", (*phases)[phaseIndex].name);
 }
 
 void App::pollActions() {
@@ -675,15 +772,86 @@ void App::pollActions() {
         if (XR_FAILED(xrGetActionStateBoolean(session, &gi, &s))) return false;
         return s.isActive && s.changedSinceLastSync && s.currentState;
     };
-    if (pressed(quitAction)) g_quit = 1;
-    if (pressed(nextAction)) nextPhase(now(), true);
+    bool select = pressed(selectAction);
+    bool back = pressed(backAction);
+
+    // The stick counts once per push: it has to come back to the middle first.
+    int stick = 0;
+    {
+        XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+        gi.action = moveAction;
+        XrActionStateFloat s{XR_TYPE_ACTION_STATE_FLOAT};
+        if (XR_SUCCEEDED(xrGetActionStateFloat(session, &gi, &s)) && s.isActive) {
+            int where = s.currentState > 0.6f ? 1 : s.currentState < -0.6f ? -1 : 0;
+            bool centred = std::fabs(s.currentState) < 0.3f;
+            if (where != 0 && stickLatch == 0) {
+                stick = where;
+                stickLatch = where;
+            } else if (centred) {
+                stickLatch = 0;
+            }
+        }
+    }
+
+    if (inMenu) {
+        if (stick > 0) moveMenu(-1);  // stick up = up the list
+        if (stick < 0) moveMenu(+1);
+        if (back) moveMenu(+1);
+        if (select) {
+            menuSince = now();
+            activate(kItems[menuIndex]);
+        }
+    } else {
+        if (back) {
+            if (opt.direct) g_quit = 1;
+            else stopProgram("back to the menu");
+        } else if (select) {
+            nextPhase(now(), true);
+        }
+    }
+}
+
+// ------------------------------------------------------------ programs
+
+void App::startProgram(Program p, double minutes) {
+    phases.clear();
+    switch (p) {
+        case Program::Wash:
+            for (auto& ph : kWash)
+                if (opt.noise || ph.mode != kNoise) phases.push_back(ph);
+            break;
+        case Program::Noise: phases = kNoiseOnly; break;
+        case Program::White: phases = kWhiteOnly; break;
+        case Program::Test: phases = kTest; break;
+    }
+    double t = now();
+    inMenu = false;
+    phaseIndex = 0;
+    phaseStart = runStart = lastReport = t;
+    runLimit = std::clamp(minutes, 0.05, kMaxMinutes) * 60.0;
+    fadeFrom = lastColor = kBlack;
+    logf("start: %s for %.1f minutes, brightness %.0f%%%s", phases[0].name, runLimit / 60.0,
+         opt.brightness * 100.0f, (p == Program::Wash && !opt.noise) ? ", no noise" : "");
+}
+
+void App::stopProgram(const char* why) {
+    logf("stop: %s after %.1f minutes", why, (now() - runStart) / 60.0);
+    inMenu = true;
+    menuSince = now();
+}
+
+void App::nextPhase(double t, bool byUser) {
+    fadeFrom = lastColor;
+    phaseIndex = (phaseIndex + 1) % phases.size();
+    phaseStart = t;
+    logf("%s: %s", byUser ? "next" : "pattern", phases[phaseIndex].name);
 }
 
 Push App::currentPush(double t) {
-    const Phase* ph = &(*phases)[phaseIndex];
+    const Phase* ph = &phases[phaseIndex];
     if (t - phaseStart >= ph->seconds) {
         nextPhase(t, false);
-        ph = &(*phases)[phaseIndex];
+        ph = &phases[phaseIndex];
     }
     double local = t - phaseStart;
 
@@ -700,14 +868,10 @@ Push App::currentPush(double t) {
         lastColor = {0.5f, 0.5f, 0.5f};  // what noise and bars average out to
     }
 
-    auto encode = [&](float v) {
-        v *= opt.brightness;
-        return srgbFormat ? srgbToLinear(v) : v;
-    };
     Push p{};
-    p.color[0] = encode(c.r);
-    p.color[1] = encode(c.g);
-    p.color[2] = encode(c.b);
+    p.color[0] = encode(c.r * opt.brightness);
+    p.color[1] = encode(c.g * opt.brightness);
+    p.color[2] = encode(c.b * opt.brightness);
     p.color[3] = 1.0f;
     p.color2[3] = 1.0f;  // bars: second colour is black
     p.time = (float)local;
@@ -717,29 +881,74 @@ Push App::currentPush(double t) {
     return p;
 }
 
-void App::renderEye(EyeSwapchain& eye, const Push& push) {
+// ------------------------------------------------------------ menu logic
+
+std::string App::itemLabel(Item it) const {
+    char buf[64];
+    switch (it) {
+        case Item::Wash30: return "Refresh   30 minutes";
+        case Item::Wash60: return "Refresh   1 hour";
+        case Item::Wash120: return "Refresh   2 hours";
+        case Item::Wash240: return "Refresh   4 hours";
+        case Item::Test: return "Test fields (look for retention)";
+        case Item::White60: return "White only   1 hour";
+        case Item::Brightness:
+            snprintf(buf, sizeof(buf), "Brightness: %d%%", (int)std::lround(opt.brightness * 100.0f));
+            return buf;
+        case Item::Noise: return opt.noise ? "Noise step: on" : "Noise step: off";
+        case Item::Quit: return "Quit";
+    }
+    return "";
+}
+
+void App::activate(Item it) {
+    switch (it) {
+        case Item::Wash30: startProgram(Program::Wash, 30); break;
+        case Item::Wash60: startProgram(Program::Wash, 60); break;
+        case Item::Wash120: startProgram(Program::Wash, 120); break;
+        case Item::Wash240: startProgram(Program::Wash, 240); break;
+        case Item::Test: startProgram(Program::Test, 10); break;
+        case Item::White60: startProgram(Program::White, 60); break;
+        case Item::Brightness:
+            opt.brightness = opt.brightness > 0.9f ? 0.75f : opt.brightness > 0.6f ? 0.5f
+                             : opt.brightness > 0.4f ? 0.25f : 1.0f;
+            break;
+        case Item::Noise: opt.noise = !opt.noise; break;
+        case Item::Quit: g_quit = 1; break;
+    }
+}
+
+void App::moveMenu(int delta) {
+    menuIndex = (menuIndex + delta + kItemCount) % kItemCount;
+    menuSince = now();
+}
+
+// ------------------------------------------------------------ drawing
+
+// Acquires the next image of a swapchain, runs `body` inside a render pass on
+// it with the pipeline bound, and hands the image back to the runtime.
+void App::draw(Target& target, const std::function<void()>& body) {
     uint32_t index = 0;
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-    XR(xrAcquireSwapchainImage(eye.handle, &ai, &index));
+    XR(xrAcquireSwapchainImage(target.handle, &ai, &index));
     XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
     wi.timeout = XR_INFINITE_DURATION;
-    XR(xrWaitSwapchainImage(eye.handle, &wi));
+    XR(xrWaitSwapchainImage(target.handle, &wi));
 
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK(vkBeginCommandBuffer(cmd, &bi));
     VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rbi.renderPass = renderPass;
-    rbi.framebuffer = eye.framebuffers[index];
-    rbi.renderArea = {{0, 0}, {eye.width, eye.height}};
+    rbi.framebuffer = target.framebuffers[index];
+    rbi.renderArea = {{0, 0}, {target.width, target.height}};
     vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-    VkViewport viewport{0, 0, (float)eye.width, (float)eye.height, 0, 1};
-    VkRect2D scissor{{0, 0}, {eye.width, eye.height}};
+    VkViewport viewport{0, 0, (float)target.width, (float)target.height, 0, 1};
+    VkRect2D scissor{{0, 0}, {target.width, target.height}};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push), &push);
-    vkCmdDraw(cmd, 3, 1, 0, 0);
+    body();
     vkCmdEndRenderPass(cmd);
     VK(vkEndCommandBuffer(cmd));
 
@@ -751,8 +960,88 @@ void App::renderEye(EyeSwapchain& eye, const Push& push) {
     VK(vkResetFences(device, 1, &fence));
 
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    XR(xrReleaseSwapchainImage(eye.handle, &ri));
+    XR(xrReleaseSwapchainImage(target.handle, &ri));
 }
+
+void App::pushSolid(Rgb c) {
+    Push p{};
+    p.color[0] = encode(c.r);
+    p.color[1] = encode(c.g);
+    p.color[2] = encode(c.b);
+    p.color[3] = 1.0f;
+    p.mode = kSolid;
+    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push), &p);
+}
+
+void App::fillRect(const Target& t, int x, int y, int w, int h) {
+    int x0 = std::max(x, 0), y0 = std::max(y, 0);
+    int x1 = std::min(x + w, (int)t.width), y1 = std::min(y + h, (int)t.height);
+    if (x1 <= x0 || y1 <= y0) return;
+    VkRect2D scissor{{x0, y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+}
+
+// 8x8 bitmap font, one filled rectangle per horizontal run of lit pixels.
+void App::drawText(const Target& t, int x, int y, int scale, const std::string& s) {
+    for (unsigned char ch : s) {
+        const char* glyph = font8x8_basic[ch < 128 ? ch : '?'];
+        for (int row = 0; row < 8; row++) {
+            unsigned bits = (unsigned char)glyph[row];
+            for (int col = 0; col < 8;) {
+                if (!(bits >> col & 1)) {
+                    col++;
+                    continue;
+                }
+                int start = col;
+                while (col < 8 && (bits >> col & 1)) col++;
+                fillRect(t, x + start * scale, y + row * scale, (col - start) * scale, scale);
+            }
+        }
+        x += 8 * scale;
+    }
+}
+
+void App::drawMenu() {
+    const Target& t = menuTarget;
+    const Rgb bg{0.06f, 0.07f, 0.09f}, text{0.62f, 0.64f, 0.68f}, dim{0.36f, 0.38f, 0.42f};
+    const Rgb accent{0.20f, 0.52f, 0.60f}, onAccent{0.02f, 0.03f, 0.04f};
+
+    pushSolid(bg);
+    fillRect(t, 0, 0, t.width, t.height);
+
+    pushSolid(accent);
+    drawText(t, 64, 56, 6, "VR PIXEL REFRESHER");
+    fillRect(t, 64, 124, 864, 4);
+
+    const int top = 168, lineH = 58, scale = 4;
+    for (int i = 0; i < kItemCount; i++) {
+        int y = top + i * lineH;
+        if (i == menuIndex) {
+            pushSolid(accent);
+            fillRect(t, 48, y - 12, t.width - 96, lineH - 4);
+            pushSolid(onAccent);
+        } else {
+            pushSolid(text);
+        }
+        drawText(t, 72, y, scale, itemLabel(kItems[i]));
+    }
+
+    pushSolid(dim);
+    int y = top + kItemCount * lineH + 28;
+    drawText(t, 64, y, 3, "Stick or B: move      Trigger or A: select");
+    drawText(t, 64, y + 36, 3, "While running:  Trigger = next   B = menu");
+    drawText(t, 64, y + 88, 3, "The noise step flickers. Turn it off if you are");
+    drawText(t, 64, y + 124, 3, "sensitive to flicker. No need to wear the headset.");
+
+    int left = (int)std::ceil(kMenuIdleSeconds - (now() - menuSince));
+    char buf[64];
+    snprintf(buf, sizeof(buf), "Closes by itself in %d:%02d", std::max(left, 0) / 60, std::max(left, 0) % 60);
+    drawText(t, 64, (int)t.height - 56, 3, buf);
+    drawText(t, (int)t.width - 64 - 8 * 3 * (int)strlen("v" APP_VERSION), (int)t.height - 56, 3, "v" APP_VERSION);
+}
+
+// ------------------------------------------------------------ frame loop
 
 void App::frame() {
     XrFrameState fs{XR_TYPE_FRAME_STATE};
@@ -763,7 +1052,8 @@ void App::frame() {
 
     std::vector<XrCompositionLayerProjectionView> projViews;
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-    const XrCompositionLayerBaseHeader* layers[1] = {};
+    XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    const XrCompositionLayerBaseHeader* layers[2] = {};
     uint32_t layerCount = 0;
 
     if (fs.shouldRender) {
@@ -776,10 +1066,20 @@ void App::frame() {
         uint32_t n = 0;
         XR(xrLocateViews(session, &li, &vs, (uint32_t)views.size(), &n, views.data()));
 
-        Push push = currentPush(now());
+        Push push{};
+        if (inMenu) {
+            push.color[3] = 1.0f;  // black behind the menu
+            push.mode = kSolid;
+        } else {
+            push = currentPush(now());
+        }
+
         projViews.resize(n, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
         for (uint32_t i = 0; i < n; i++) {
-            renderEye(eyes[i], push);
+            draw(eyes[i], [&] {
+                vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push), &push);
+                vkCmdDraw(cmd, 3, 1, 0, 0);
+            });
             projViews[i].pose = views[i].pose;
             if (!(vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) projViews[i].pose.orientation.w = 1.0f;
             projViews[i].fov = views[i].fov;
@@ -789,8 +1089,19 @@ void App::frame() {
         layer.space = viewSpace;
         layer.viewCount = n;
         layer.views = projViews.data();
-        layers[0] = (const XrCompositionLayerBaseHeader*)&layer;
-        layerCount = 1;
+        layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&layer;
+
+        if (inMenu) {
+            draw(menuTarget, [&] { drawMenu(); });
+            quad.space = localSpace;
+            quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            quad.subImage.swapchain = menuTarget.handle;
+            quad.subImage.imageRect = {{0, 0}, {(int32_t)menuTarget.width, (int32_t)menuTarget.height}};
+            quad.pose.orientation.w = 1.0f;
+            quad.pose.position = {0.0f, 0.0f, -1.6f};
+            quad.size = {1.4f, 1.4f * (float)kMenuH / (float)kMenuW};
+            layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&quad;
+        }
         frameCount++;
     }
 
@@ -803,41 +1114,40 @@ void App::frame() {
 }
 
 void App::run() {
-    switch (opt.program) {
-        case Program::Wash: phases = &kWash; break;
-        case Program::Noise: phases = &kNoiseOnly; break;
-        case Program::White: phases = &kWhiteOnly; break;
-        case Program::Test: phases = &kTest; break;
-    }
-    t0 = std::chrono::steady_clock::now();
-    phaseStart = 0;
-    const double limit = opt.minutes * 60.0;
-    double lastReport = 0;
-    logf("pattern: %s (stops by itself after %.1f minutes)", (*phases)[0].name, opt.minutes);
+    menuSince = now();
+    if (opt.direct) startProgram(opt.program, opt.minutes);
+    else logf("menu open (closes by itself after %.0f idle seconds)", kMenuIdleSeconds);
 
+    double exitAsked = 0;
     while (g_quit != 2) {
         pollEvents();
         if (g_quit == 2) break;
-
         double t = now();
-        if ((g_quit == 1 || t >= limit) && !exitRequested) {
-            logf(g_quit == 1 ? "quit requested" : "time is up");
-            exitRequested = true;
-            if (running) {
-                XR(xrRequestExitSession(session));
-            } else {
-                break;
-            }
+
+        if (!inMenu && t - runStart >= runLimit) {
+            if (opt.direct) g_quit = 1;
+            stopProgram("time is up");
         }
+        if (inMenu && !opt.direct && g_quit == 0 && t - menuSince >= kMenuIdleSeconds) {
+            logf("menu left alone, closing");
+            g_quit = 1;
+        }
+        if (g_quit == 1 && !exitRequested) {
+            exitRequested = true;
+            exitAsked = t;
+            if (!running) break;
+            XR(xrRequestExitSession(session));
+        }
+
         if (running) {
             pollActions();
             frame();
-            if (t - lastReport >= 60.0) {
+            if (!inMenu && t - lastReport >= 60.0) {
                 lastReport = t;
-                logf("%.0f of %.0f minutes, %d frames", t / 60.0, opt.minutes, frameCount);
+                logf("%.0f of %.0f minutes (%s)", (t - runStart) / 60.0, runLimit / 60.0, stateName(state));
             }
         } else {
-            if (exitRequested && t > limit + 10.0) break;  // runtime never answered
+            if (exitRequested && t - exitAsked > 10.0) break;  // the runtime never answered
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
     }
@@ -846,15 +1156,18 @@ void App::run() {
 
 void App::destroy() {
     if (device) vkDeviceWaitIdle(device);
-    for (auto& eye : eyes) {
-        for (auto fb : eye.framebuffers) vkDestroyFramebuffer(device, fb, nullptr);
-        for (auto v : eye.views) vkDestroyImageView(device, v, nullptr);
-        if (eye.handle) xrDestroySwapchain(eye.handle);
-    }
+    auto destroyTarget = [&](Target& t) {
+        for (auto fb : t.framebuffers) vkDestroyFramebuffer(device, fb, nullptr);
+        for (auto v : t.views) vkDestroyImageView(device, v, nullptr);
+        if (t.handle) xrDestroySwapchain(t.handle);
+    };
+    for (auto& eye : eyes) destroyTarget(eye);
+    destroyTarget(menuTarget);
     if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
     if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
     if (renderPass) vkDestroyRenderPass(device, renderPass, nullptr);
     if (viewSpace) xrDestroySpace(viewSpace);
+    if (localSpace) xrDestroySpace(localSpace);
     if (session) xrDestroySession(session);
     if (fence) vkDestroyFence(device, fence, nullptr);
     if (pool) vkDestroyCommandPool(device, pool, nullptr);
