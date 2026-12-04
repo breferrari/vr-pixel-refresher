@@ -130,6 +130,10 @@ never changes that setting.
 
 The runtime still applies its lens distortion, so panel pixels outside the visible lens area are not reached.
 
+On the Steam Frame, the library entry starts `launch.sh`. SteamVR hides its dashboard by itself only for apps it
+starts through its own launcher, so the script asks it to (`vrcmd --hidedashboard`) once the app's view is on screen.
+Without that the app would come up behind the dashboard's "Resume Game" page.
+
 ## License
 
 MIT
