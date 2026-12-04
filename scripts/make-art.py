@@ -3,8 +3,8 @@
 
   scripts/make-art.py
 
-Needs rsvg-convert. Writes cover.png (600x900), wide.png (920x430), hero.png (1920x620), logo.png (900x200)
-and icon.png (256x256).
+Needs rsvg-convert. Writes the Steam library images to art/ (cover, wide, hero, logo, icon) and the pictures for the README and
+GitHub to docs/ (social.png, cycle.png).
 """
 import os, subprocess, tempfile
 
@@ -54,13 +54,61 @@ ARTS = {
     "icon.png": (256, 256, lambda w, h: background(w, h) + pixels(w / 2, h / 2, w * 0.76)),
 }
 
-os.makedirs(os.path.join(ROOT, "art"), exist_ok=True)
-for name, (w, h, body) in ARTS.items():
-    svg = f"<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'>{body(w, h)}</svg>"
-    with tempfile.NamedTemporaryFile("w", suffix=".svg", delete=False) as f:
-        f.write(svg)
-    try:
-        subprocess.run(["rsvg-convert", "-w", str(w), "-h", str(h), "-o", os.path.join(ROOT, "art", name), f.name], check=True)
-    finally:
-        os.unlink(f.name)
-    print("art/" + name)
+
+
+def cycle(w, h):
+    """The refresh cycle as a strip: one block per step, as wide as the step is long."""
+    import random
+    steps = [("white", 30, "#f2f2f2"), ("black", 6, "#000000"), ("white", 30, "#f2f2f2"), ("red", 6, "#ff2a2a"),
+             ("green", 6, "#1fd655"), ("blue", 6, "#2a55ff"), ("white", 30, "#f2f2f2"), ("noise", 12, None),
+             ("bars", 12, None), ("white", 30, "#f2f2f2"), ("grey", 8, "#808080")]
+    total = sum(sec for _, sec, _ in steps)
+    pad, top, bar_h = 40, 96, 150
+    scale = (w - 2 * pad) / total
+    rng = random.Random(7)
+    out = [f"<rect width='{w}' height='{h}' fill='#0c1c26'/>",
+           text(pad, 58, 30, "One refresh cycle, about 3 minutes, repeating", weight=600)]
+    x = pad
+    for i, (name, sec, color) in enumerate(steps):
+        bw = sec * scale
+        out.append(f"<clipPath id='c{i}'><rect x='{x:.1f}' y='{top}' width='{bw - 3:.1f}' height='{bar_h}' rx='6'/></clipPath>")
+        group = [f"<rect x='{x:.1f}' y='{top}' width='{bw:.1f}' height='{bar_h}' fill='{color or '#000000'}'/>"]
+        if name == "noise":
+            cell = 6
+            for cy in range(top, top + bar_h, cell):
+                for cx in range(int(x), int(x + bw), cell):
+                    r, g, b = (rng.choice((0, 255)) for _ in range(3))
+                    group.append(f"<rect x='{cx}' y='{cy}' width='{cell}' height='{cell}' fill='rgb({r},{g},{b})'/>")
+        if name == "bars":
+            for k in range(-8, 12):
+                bx = x + k * 26
+                group.append(f"<polygon points='{bx:.1f},{top} {bx + 13:.1f},{top} {bx + 13 - bar_h / 2:.1f},{top + bar_h} "
+                             f"{bx - bar_h / 2:.1f},{top + bar_h}' fill='#f2f2f2'/>")
+        out.append(f"<g clip-path='url(#c{i})'>{''.join(group)}</g>")
+        narrow = bw < 60   # the short steps sit side by side, so their labels have to be small
+        out.append(text(x + (bw - 3) / 2, top + bar_h + 34, 13 if narrow else 19, name, "middle", 400, 0.85))
+        out.append(text(x + (bw - 3) / 2, top + bar_h + 58, 13 if narrow else 16, f"{sec} s", "middle", 400, 0.55))
+        x += bw
+    return "".join(out)
+
+
+DOCS = {
+    # GitHub's social preview size. Also the picture at the top of the README.
+    "social.png": (1280, 640, lambda w, h: background(w, h) + pixels(w * 0.22, h / 2, h * 0.56)
+                   + text(w * 0.44, h * 0.44, 92, "VR Pixel") + text(w * 0.44, h * 0.61, 92, "Refresher")
+                   + text(w * 0.44, h * 0.73, 28, "Retention test and refresh for VR headsets", weight=400, opacity=0.8)),
+    "cycle.png": (1280, 330, cycle),
+}
+
+for folder, arts in (("art", ARTS), ("docs", DOCS)):
+    os.makedirs(os.path.join(ROOT, folder), exist_ok=True)
+    for name, (w, h, body) in arts.items():
+        svg = f"<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'>{body(w, h)}</svg>"
+        with tempfile.NamedTemporaryFile("w", suffix=".svg", delete=False) as f:
+            f.write(svg)
+        try:
+            subprocess.run(["rsvg-convert", "-w", str(w), "-h", str(h), "-o", os.path.join(ROOT, folder, name), f.name],
+                           check=True)
+        finally:
+            os.unlink(f.name)
+        print(folder + "/" + name)

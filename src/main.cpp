@@ -70,6 +70,8 @@ static PFN_xrGetVulkanGraphicsRequirements2KHR xrGetVulkanGraphicsRequirements2K
 static PFN_xrCreateVulkanInstanceKHR xrCreateVulkanInstanceKHR = nullptr;
 static PFN_xrGetVulkanGraphicsDevice2KHR xrGetVulkanGraphicsDevice2KHR = nullptr;
 static PFN_xrCreateVulkanDeviceKHR xrCreateVulkanDeviceKHR = nullptr;
+static PFN_xrGetDisplayRefreshRateFB xrGetDisplayRefreshRateFB = nullptr;
+
 
 // The Steam Frame controllers have their own profile (with a D-pad), which
 // the OpenXR headers do not know yet. Without it SteamVR presents them as
@@ -306,6 +308,11 @@ struct App {
     Rgb fadeFrom = kBlack;
     Rgb lastColor = kBlack;
     int32_t frameCount = 0;
+    std::vector<XrSwapchain> acquired;  // images taken this frame, to give back
+    bool hasRefreshRate = false;
+    float refreshRate = 0;       // what the runtime reports, 0 if unknown
+    double renderSeconds = 0;    // time between the first and the last rendered frame
+    double firstFrameAt = -1;
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
 
     double now() const {
@@ -334,7 +341,9 @@ struct App {
     void activate(Item it);
     void moveMenu(int delta);
 
+    void beginDrawing();
     void draw(Target& target, const std::function<void()>& body);
+    void finishDrawing();
     void pushSolid(Rgb c);
     void fillRect(const Target& t, int x, int y, int w, int h);
     void drawText(const Target& t, int x, int y, int scale, const std::string& s);
@@ -357,11 +366,13 @@ void App::createInstance() {
     for (auto& e : exts) {
         if (!strcmp(e.extensionName, XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME)) hasVulkan2 = true;
         if (!strcmp(e.extensionName, kFrameControllerExtension)) hasFrameController = true;
+        if (!strcmp(e.extensionName, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)) hasRefreshRate = true;
     }
     if (!hasVulkan2) fail("the OpenXR runtime does not offer " XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME);
 
     std::vector<const char*> enabled = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
     if (hasFrameController) enabled.push_back(kFrameControllerExtension);
+    if (hasRefreshRate) enabled.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
     XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
     strncpy(ci.applicationInfo.applicationName, "vr-pixel-refresher", XR_MAX_APPLICATION_NAME_SIZE - 1);
     ci.applicationInfo.applicationVersion = 1;
@@ -377,6 +388,9 @@ void App::createInstance() {
     LOAD(xrCreateVulkanInstanceKHR);
     LOAD(xrGetVulkanGraphicsDevice2KHR);
     LOAD(xrCreateVulkanDeviceKHR);
+    if (hasRefreshRate) {
+        LOAD(xrGetDisplayRefreshRateFB);
+    }
 #undef LOAD
 
     XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
@@ -589,6 +603,11 @@ void App::createSession() {
     XR(xrCreateReferenceSpace(session, &rsci, &viewSpace));
     rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
     XR(xrCreateReferenceSpace(session, &rsci, &localSpace));
+
+    // The refresh rate is the user's and the system's choice: it is only
+    // reported here, never changed.
+    if (hasRefreshRate && XR_SUCCEEDED(xrGetDisplayRefreshRateFB(session, &refreshRate)))
+        logf("refresh rate: %.0f Hz", refreshRate);
 }
 
 Target App::createTarget(uint32_t width, uint32_t height) {
@@ -785,6 +804,10 @@ void App::pollEvents() {
             } else if (state == XR_SESSION_STATE_EXITING || state == XR_SESSION_STATE_LOSS_PENDING) {
                 g_quit = 2;
             }
+        } else if (ev.type == XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
+            auto* e = (XrEventDataDisplayRefreshRateChangedFB*)&ev;
+            refreshRate = e->toDisplayRefreshRate;
+            logf("refresh rate: %.0f Hz -> %.0f Hz", e->fromDisplayRefreshRate, e->toDisplayRefreshRate);
         } else if (ev.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
             logProfiles();
         } else if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
@@ -964,19 +987,27 @@ void App::moveMenu(int delta) {
 
 // ------------------------------------------------------------ drawing
 
-// Acquires the next image of a swapchain, runs `body` inside a render pass on
-// it with the pipeline bound, and hands the image back to the runtime.
+// All drawing of one frame goes into a single command buffer: beginDrawing,
+// any number of draw() calls, then finishDrawing, which submits once, waits
+// for the GPU and hands the images back to the runtime.
+void App::beginDrawing() {
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK(vkBeginCommandBuffer(cmd, &bi));
+    acquired.clear();
+}
+
+// Acquires the next image of a swapchain and runs `body` inside a render pass
+// on it, with the pipeline bound.
 void App::draw(Target& target, const std::function<void()>& body) {
     uint32_t index = 0;
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     XR(xrAcquireSwapchainImage(target.handle, &ai, &index));
+    acquired.push_back(target.handle);
     XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
     wi.timeout = XR_INFINITE_DURATION;
     XR(xrWaitSwapchainImage(target.handle, &wi));
 
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    VK(vkBeginCommandBuffer(cmd, &bi));
     VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rbi.renderPass = renderPass;
     rbi.framebuffer = target.framebuffers[index];
@@ -989,17 +1020,21 @@ void App::draw(Target& target, const std::function<void()>& body) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     body();
     vkCmdEndRenderPass(cmd);
-    VK(vkEndCommandBuffer(cmd));
+}
 
+void App::finishDrawing() {
+    VK(vkEndCommandBuffer(cmd));
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     VK(vkQueueSubmit(queue, 1, &si, fence));
     VK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
     VK(vkResetFences(device, 1, &fence));
-
-    XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    XR(xrReleaseSwapchainImage(target.handle, &ri));
+    for (XrSwapchain sc : acquired) {
+        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        XR(xrReleaseSwapchainImage(sc, &ri));
+    }
+    acquired.clear();
 }
 
 void App::pushSolid(Rgb c) {
@@ -1124,6 +1159,7 @@ void App::frame() {
             push = currentPush(now());
         }
 
+        beginDrawing();
         projViews.resize(n, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
         for (uint32_t i = 0; i < n; i++) {
             draw(eyes[i], [&] {
@@ -1159,7 +1195,11 @@ void App::frame() {
             quad.size = {width, width * (float)h / (float)menuTarget.width};
             layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&quad;
         }
+        finishDrawing();
         frameCount++;
+        double t = now();
+        if (firstFrameAt < 0) firstFrameAt = t;
+        renderSeconds = t - firstFrameAt;
     }
 
     XrFrameEndInfo fei{XR_TYPE_FRAME_END_INFO};
@@ -1208,7 +1248,8 @@ void App::run() {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
     }
-    logf("done: %d frames in %.1f minutes", frameCount, now() / 60.0);
+    logf("done: %d frames in %.1f minutes, %.1f frames per second", frameCount, now() / 60.0,
+         renderSeconds > 0 ? (frameCount - 1) / renderSeconds : 0.0);
 }
 
 void App::destroy() {

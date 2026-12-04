@@ -1,5 +1,7 @@
 # vr-pixel-refresher
 
+![VR Pixel Refresher](docs/social.png)
+
 A pixel refresher and retention test for VR headsets.
 
 It fills both eyes, edge to edge, with slowly changing full-field colour, pixel noise and drifting bars.
@@ -60,6 +62,8 @@ So the refresh cycle (about 3 minutes, repeating) is two thirds plain white in 3
 red, green, blue, noise and drifting-bar steps in between, and a grey field at the end of each cycle for checking
 progress. Expect hours, not minutes.
 
+![One refresh cycle: white, black, white, red, green, blue, white, noise, bars, white, grey](docs/cycle.png)
+
 Sources: [Wikipedia: Image persistence](https://en.wikipedia.org/wiki/Image_persistence),
 [Apple: avoiding image persistence](https://support.apple.com/en-us/HT201786),
 [LG manual: image persistence](https://www.manualslib.com/manual/93261/Lg-23lx2r.html?page=32),
@@ -108,7 +112,8 @@ OpenXR with Vulkan (`XR_KHR_vulkan_enable2`), no window. Each eye gets one full-
 shader draws the pattern. The Steam Frame controllers are used through their own OpenXR profile
 (`XR_VALVE_frame_controller_interaction`) when the runtime offers it. The menu is a quad layer drawn with the same triangle and scissor rectangles, using a
 public-domain 8x8 bitmap font (`third_party/font8x8_basic.h`). The layer is submitted in head-locked (`VIEW`) space, so the compositor has nothing to
-reproject and the field stays glued to the display.
+reproject and the field stays glued to the display. It renders at whatever refresh rate the runtime gives it and
+never changes that setting.
 
 The runtime still applies its lens distortion, so panel pixels outside the visible lens area are not reached.
 
