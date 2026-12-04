@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(vr-pixel-refresher VERSION 0.3.0 LANGUAGES C CXX)
+project(vr-pixel-refresher VERSION 0.3.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -41,12 +41,15 @@ endforeach()
 add_executable(vr-pixel-refresher src/main.cpp ${SHADER_INCS})
 target_include_directories(vr-pixel-refresher PRIVATE ${SHADER_OUT} third_party)
 target_compile_definitions(vr-pixel-refresher PRIVATE APP_VERSION="${PROJECT_VERSION}")
-target_compile_options(vr-pixel-refresher PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+# -funsigned-char: the bundled font table is a plain char array holding values above 127, which
+# only compiles where char is unsigned (it is on ARM, it is not on x86).
+target_compile_options(vr-pixel-refresher PRIVATE -Wall -Wextra -Wno-missing-field-initializers -funsigned-char)
 target_link_libraries(vr-pixel-refresher PRIVATE OpenXR::openxr_loader Vulkan::Vulkan)
 
 # The binary and the loader end up side by side in build/bin, and the binary
 # looks for the loader next to itself. scripts/make-release.sh packs them from there.
+# BUILD_RPATH_USE_ORIGIN keeps the absolute build folder out of the binary.
 set_target_properties(vr-pixel-refresher PROPERTIES
-  BUILD_RPATH "$ORIGIN"
+  BUILD_RPATH_USE_ORIGIN ON
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set_target_properties(openxr_loader PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

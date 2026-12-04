@@ -36,6 +36,9 @@ NAME="vr-pixel-refresher-v$VERSION-steamos-arm64"
 cp "$WORK/build/bin/vr-pixel-refresher" "$STAGE/"
 cp "$WORK/build/bin/libopenxr_loader.so.1" "$STAGE/"       # follows the symlink: one real file
 strip "$STAGE/vr-pixel-refresher" "$STAGE/libopenxr_loader.so.1"
+# The program must look for the loader next to itself and nowhere else (no build folder left in it).
+RUNPATH="$(readelf -d "$STAGE/vr-pixel-refresher" | sed -n 's/.*(RUNPATH).*\[\(.*\)\]/\1/p')"
+[ "$RUNPATH" = '$ORIGIN' ] || { echo "Unexpected library search path in the binary: '$RUNPATH'"; exit 1; }
 cp "$SRC/launch.sh" "$SRC/uninstall.sh" "$SRC/LICENSE" "$SRC/README.md" "$STAGE/"
 cp "$SRC/scripts/steamcef.py" "$SRC/scripts/steam-setup.py" "$STAGE/scripts/"
 cp -r "$SRC/art" "$STAGE/art"

@@ -44,7 +44,8 @@ cp -a --remove-destination "$WORK/vr-pixel-refresher/." "$DEST/"
 
 echo "== adding to Steam"
 python3 -I "$DEST/scripts/steam-setup.py" add "$DEST" ||
-  echo "Steam was not reachable. Add it by hand: Steam > Add a Non-Steam Game > $DEST/launch.sh"
+  echo "The Steam step did not finish (see the message above). If \"VR Pixel Refresher\" is not in the library,
+add it by hand: Steam > Add a Non-Steam Game > $DEST/launch.sh"
 
 echo
 echo "Done: $("$DEST/vr-pixel-refresher" --version). Open \"VR Pixel Refresher\" from the Steam library, in the headset."

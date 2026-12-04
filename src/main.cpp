@@ -105,7 +105,7 @@ struct Options {
     float brightness = 1.0f;
     bool noise = true;    // keep the noise step in the wash cycle
     bool probe = false;
-    bool direct = false;  // a mode was given on the command line: no menu
+    bool direct = false;  // run options were given on the command line: no menu
 };
 
 static const double kMaxMinutes = 1440.0;
@@ -115,11 +115,12 @@ static void usage() {
     puts("vr-pixel-refresher " APP_VERSION "\n"
          "\n"
          "Usage: vr-pixel-refresher                 open the menu in the headset\n"
-         "       vr-pixel-refresher --mode MODE [--minutes N] [--brightness X] [--no-noise]\n"
+         "       vr-pixel-refresher [--mode MODE] [--minutes N] [--brightness X] [--no-noise]\n"
+         "                                          run one pattern without the menu\n"
          "       vr-pixel-refresher --probe\n"
          "\n"
          "Modes\n"
-         "  wash   mostly white, with black, colours, noise and bars mixed in\n"
+         "  wash   (default) mostly white, with black, colours, noise and bars mixed in\n"
          "  noise  random on/off subpixels only\n"
          "  white  plain white field\n"
          "  test   uniform fields for spotting retention; trigger steps to the next one\n"
@@ -132,11 +133,19 @@ static void usage() {
          "\n"
          "Controls\n"
          "  menu:     stick or D-pad = move and change a value, trigger or A = select\n"
-         "  running:  trigger or A = next pattern, B = back (to the menu, or quit with --mode)\n"
+         "  running:  trigger or A = next pattern, B = back to the menu (quit, without the menu)\n"
          "  Ctrl+C in the terminal also quits.\n"
          "\n"
          "Warning: the noise pattern flickers at pixel level. Do not use it, or look at it,\n"
          "if you are sensitive to flicker. The headset does not need to be on your head.");
+}
+
+// A number from the command line; anything that is not a plain finite number is an error.
+static double parseNumber(const std::string& option, const std::string& text) {
+    char* end = nullptr;
+    double v = strtod(text.c_str(), &end);
+    if (text.empty() || *end != '\0' || !std::isfinite(v)) fail(option + " needs a number, got '" + text + "'");
+    return v;
 }
 
 static Options parseArgs(int argc, char** argv) {
@@ -158,6 +167,7 @@ static Options parseArgs(int argc, char** argv) {
             o.probe = true;
         } else if (a == "--no-noise") {
             o.noise = false;
+            o.direct = true;
         } else if (a == "--mode") {
             std::string m = value();
             if (m == "wash") o.program = Program::Wash;
@@ -167,10 +177,12 @@ static Options parseArgs(int argc, char** argv) {
             else fail("unknown mode: " + m);
             o.direct = true;
         } else if (a == "--minutes") {
-            o.minutes = atof(value().c_str());  // startProgram keeps it within limits
+            o.minutes = parseNumber(a, value());  // startProgram keeps it within limits
             minutesSet = true;
+            o.direct = true;
         } else if (a == "--brightness") {
-            o.brightness = std::clamp((float)atof(value().c_str()), 0.1f, 1.0f);
+            o.brightness = std::clamp((float)parseNumber(a, value()), 0.1f, 1.0f);
+            o.direct = true;
         } else {
             fail("unknown option: " + a + " (try --help)");
         }
@@ -362,6 +374,9 @@ struct App {
     size_t phaseIndex = 0;
     double phaseStart = 0;  // seconds on the app clock
     double runStart = 0, runLimit = 0;
+    double bannerStart = -1;  // first frame of the current run; -1 = not shown yet
+    bool placePanel = true;   // put the panel in front of the head on the next frame
+    XrPosef panelPose{{0, 0, 0, 1}, {0, 0, -1.6f}};
     std::string runTitle;
     double lastReport = 0;
     Rgb fadeFrom = kBlack;
@@ -409,6 +424,7 @@ struct App {
     void drawText(const Target& t, int x, int y, int scale, const std::string& s);
     void drawMenu();
     void drawBanner();
+    void placePanelInFront(XrTime time, const Panel& panel);
 
     void frame();
     void run();
@@ -921,6 +937,7 @@ void App::pollActions() {
     int sideways = stickStep(stickXAction, stickXLatch) + (pressed(rightAction) ? 1 : 0) - (pressed(leftAction) ? 1 : 0);
 
     if (inMenu) {
+        if (select || back || vertical != 0 || sideways != 0) menuSince = now();
         if (vertical > 0) moveMenu(-1);  // up = up the list
         if (vertical < 0) moveMenu(+1);
         if (sideways != 0) changeValue(kRows[menuIndex].row, sideways > 0 ? 1 : -1);
@@ -951,6 +968,8 @@ void App::startProgram(Program p, double minutes, const std::string& title) {
     phaseIndex = 0;
     phaseStart = runStart = lastReport = t;
     runLimit = std::clamp(minutes, 0.05, kMaxMinutes) * 60.0;
+    bannerStart = -1;
+    placePanel = true;
     fadeFrom = lastColor = kBlack;
     logf("start: %s, %.1f minutes, brightness %.0f%%", title.c_str(), runLimit / 60.0, opt.brightness * 100.0f);
 }
@@ -964,6 +983,7 @@ void App::stopProgram(const char* why) {
     } else {
         inMenu = true;
         menuSince = now();
+        placePanel = true;
     }
 }
 
@@ -1184,7 +1204,26 @@ void App::drawBanner() {
     push(solidPush(kText));
     drawText(t, 48, 36, 4, runTitle);
     push(solidPush(kDim));
-    drawText(t, 48, 104, 3, phases.size() > 1 ? "Trigger or A: next pattern      B: back" : "B: back");
+    std::string keys = phases.size() > 1 ? "Trigger or A: next pattern      " : "";
+    drawText(t, 48, 104, 3, keys + (opt.direct ? "B: quit" : "B: back"));
+}
+
+// The menu and the banner appear where the user is looking when they open,
+// upright and at eye level, and then stay put in the room.
+void App::placePanelInFront(XrTime time, const Panel& panel) {
+    const float distance = 1.6f;
+    XrSpaceLocation head{XR_TYPE_SPACE_LOCATION};
+    const XrSpaceLocationFlags needed = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+    if (XR_FAILED(xrLocateSpace(viewSpace, localSpace, time, &head)) || (head.locationFlags & needed) != needed) {
+        panelPose = {{0, 0, 0, 1}, {0, panel.y, -distance}};  // no tracking: where LOCAL space faces
+        return;
+    }
+    // Keep only the turn around the vertical axis, so the panel never tilts.
+    const XrQuaternionf& q = head.pose.orientation;
+    float yaw = std::atan2(2.0f * (q.w * q.y + q.x * q.z), 1.0f - 2.0f * (q.y * q.y + q.x * q.x));
+    panelPose.orientation = {0, std::sin(yaw / 2), 0, std::cos(yaw / 2)};
+    panelPose.position = {head.pose.position.x - std::sin(yaw) * distance, head.pose.position.y + panel.y,
+                          head.pose.position.z - std::cos(yaw) * distance};
 }
 
 // ------------------------------------------------------------ frame loop
@@ -1234,8 +1273,14 @@ void App::frame() {
         layer.views = projViews.data();
         layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&layer;
 
-        const Panel* panel = inMenu ? &kMenuPanel : (t - runStart < kBannerSeconds ? &kBannerPanel : nullptr);
+        // The banner's seconds count from the first frame of the run that was actually shown.
+        if (!inMenu && bannerStart < 0) bannerStart = t;
+        const Panel* panel = inMenu ? &kMenuPanel : (t - bannerStart < kBannerSeconds ? &kBannerPanel : nullptr);
         if (panel) {
+            if (placePanel) {
+                placePanelInFront(fs.predictedDisplayTime, *panel);
+                placePanel = false;
+            }
             beginTarget(menuTarget);
             if (inMenu) drawMenu();
             else drawBanner();
@@ -1244,8 +1289,7 @@ void App::frame() {
             quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
             quad.subImage.swapchain = menuTarget.handle;
             quad.subImage.imageRect = {{0, 0}, {(int32_t)menuTarget.width, (int32_t)panel->heightPx}};
-            quad.pose.orientation.w = 1.0f;
-            quad.pose.position = {0.0f, panel->y, -1.6f};
+            quad.pose = panelPose;
             quad.size = {panel->widthMetres, panel->widthMetres * (float)panel->heightPx / (float)menuTarget.width};
             layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&quad;
         }

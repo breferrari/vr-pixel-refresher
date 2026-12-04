@@ -92,7 +92,8 @@ Sources: [Wikipedia: Image persistence](https://en.wikipedia.org/wiki/Image_pers
 
 ## Command line
 
-The same program also runs from a terminal, without the menu:
+The same program also runs from a terminal. With any of `--mode`, `--minutes`, `--brightness` or `--no-noise` it runs
+one pattern without the menu (`wash` unless `--mode` says otherwise):
 
 ```
 vr-pixel-refresher --mode wash --minutes 60    # the refresh cycle for an hour
@@ -102,7 +103,7 @@ vr-pixel-refresher --mode wash --no-noise --brightness 0.5
 vr-pixel-refresher --probe                     # print what the OpenXR runtime reports, show nothing
 ```
 
-With `--mode`, B quits. Ctrl+C in the terminal also quits.
+Without the menu, B quits. Ctrl+C in the terminal also quits.
 
 ## Build
 

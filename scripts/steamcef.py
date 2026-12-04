@@ -3,7 +3,7 @@
 
 Steam's interface is a web page; on the Steam Frame its debugging port listens on 127.0.0.1:8080. Through it we call
 the same functions the interface itself uses (SteamClient.Apps.AddShortcut, RemoveShortcut, SetShortcutIcon,
-SetCustomArtworkForApp). When the port isn't reachable, callers fall back to editing files before Steam's next start.
+SetCustomArtworkForApp).
 
   steamcef.py available
   steamcef.py eval "<javascript>"
@@ -91,6 +91,8 @@ def steam_eval(expression, timeout=20):
                 if b0 & 0x80:
                     reply, text = json.loads(text), b""
                     if reply.get("id") == 1:
+                        if "error" in reply:   # the request itself was refused, for example while Steam reloads
+                            raise SteamUnavailable(f"Steam refused the request: {reply['error'].get('message', 'error')}")
                         result = reply.get("result", {})
                         if "exceptionDetails" in result:
                             detail = result["exceptionDetails"].get("exception", {}).get("description", "error")
