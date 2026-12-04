@@ -37,6 +37,8 @@ def add(folder):
     else:
         appid = steamcef.add_shortcut(NAME, exe)
         print(f"added to the Steam library ({appid})")
+    # Without this Steam treats the entry as a flat gamepad app: it opens its own pause menu over the app at start.
+    steamcef._call("SetShortcutIsVR", appid, True)
     art = os.path.join(folder, "art")
     steamcef.set_icon(appid, os.path.join(art, "icon.png"))
     for kind in ("cover", "wide", "hero", "logo"):
