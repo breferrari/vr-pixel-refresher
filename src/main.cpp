@@ -376,6 +376,7 @@ struct App {
     double runStart = 0, runLimit = 0;
     double bannerStart = -1;  // first frame of the current run; -1 = not shown yet
     bool placePanel = true;   // put the panel in front of the head on the next frame
+    XrTime replaceAfter = 0;  // the room's origin is about to move: place the panel again from this time on
     XrPosef panelPose{{0, 0, 0, 1}, {0, 0, -1.6f}};
     std::string runTitle;
     double lastReport = 0;
@@ -891,6 +892,10 @@ void App::pollEvents() {
         } else if (ev.type == XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
             auto* e = (XrEventDataDisplayRefreshRateChangedFB*)&ev;
             logf("refresh rate: %.0f Hz -> %.0f Hz", e->fromDisplayRefreshRate, e->toDisplayRefreshRate);
+        } else if (ev.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+            // A recentre moves LOCAL space, and the panel with it. SteamVR does one right after an app starts.
+            auto* e = (XrEventDataReferenceSpaceChangePending*)&ev;
+            if (e->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL) replaceAfter = e->changeTime;
         } else if (ev.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
             logProfiles();
         } else if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
@@ -1216,6 +1221,7 @@ void App::placePanelInFront(XrTime time, const Panel& panel) {
     const XrSpaceLocationFlags needed = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
     if (XR_FAILED(xrLocateSpace(viewSpace, localSpace, time, &head)) || (head.locationFlags & needed) != needed) {
         panelPose = {{0, 0, 0, 1}, {0, panel.y, -distance}};  // no tracking: where LOCAL space faces
+        logf("panel placed: no head position yet, using the room's front");
         return;
     }
     // Keep only the turn around the vertical axis, so the panel never tilts.
@@ -1224,6 +1230,8 @@ void App::placePanelInFront(XrTime time, const Panel& panel) {
     panelPose.orientation = {0, std::sin(yaw / 2), 0, std::cos(yaw / 2)};
     panelPose.position = {head.pose.position.x - std::sin(yaw) * distance, head.pose.position.y + panel.y,
                           head.pose.position.z - std::cos(yaw) * distance};
+    logf("panel placed: head at (%.2f, %.2f, %.2f), facing %.0f degrees", head.pose.position.x, head.pose.position.y,
+         head.pose.position.z, yaw * 57.29578f);
 }
 
 // ------------------------------------------------------------ frame loop
@@ -1277,6 +1285,10 @@ void App::frame() {
         if (!inMenu && bannerStart < 0) bannerStart = t;
         const Panel* panel = inMenu ? &kMenuPanel : (t - bannerStart < kBannerSeconds ? &kBannerPanel : nullptr);
         if (panel) {
+            if (replaceAfter != 0 && fs.predictedDisplayTime >= replaceAfter) {
+                replaceAfter = 0;
+                placePanel = true;
+            }
             if (placePanel) {
                 placePanelInFront(fs.predictedDisplayTime, *panel);
                 placePanel = false;
