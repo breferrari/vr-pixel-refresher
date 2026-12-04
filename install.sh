@@ -39,7 +39,8 @@ echo "== installing to $DEST"
 tar -xzf "$WORK/release.tar.gz" -C "$WORK"
 [ -x "$WORK/vr-pixel-refresher/vr-pixel-refresher" ] || { echo "The archive is not a vr-pixel-refresher release."; exit 1; }
 mkdir -p "$DEST"
-cp -a "$WORK/vr-pixel-refresher/." "$DEST/"
+# Replace files instead of writing into them, so updating works while the app is running.
+cp -a --remove-destination "$WORK/vr-pixel-refresher/." "$DEST/"
 
 echo "== adding to Steam"
 python3 -I "$DEST/scripts/steam-setup.py" add "$DEST" ||
