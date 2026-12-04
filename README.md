@@ -5,7 +5,34 @@ A pixel refresher and retention test for VR headsets.
 It fills both eyes, edge to edge, with slowly changing full-field colour, pixel noise and drifting bars.
 A flat video or a virtual cinema screen can't do that inside a headset: they only cover part of the panel.
 
-**Status: early.** Built and started on a Steam Frame (SteamOS, ARM64). Not yet tried on other headsets.
+**Status: early.** Built for and tested on a Steam Frame (SteamOS, ARM64). Other OpenXR headsets should work when built
+from source, but nobody has tried yet.
+
+## Install on a Steam Frame
+
+In Desktop Mode, open Konsole and run:
+
+```
+curl -fsSL https://raw.githubusercontent.com/breferrari/vr-pixel-refresher/main/install.sh | bash
+```
+
+No password, nothing system-wide, nothing restarts. It downloads the latest release into
+`~/.local/share/vr-pixel-refresher` and adds **VR Pixel Refresher** to your Steam library. Open it there, in the headset.
+
+Run the same line again to update. Uninstall: `bash ~/.local/share/vr-pixel-refresher/uninstall.sh`.
+
+## The menu
+
+| Item | What it does |
+|---|---|
+| Refresh 30 minutes / 1 / 2 / 4 hours | Runs the refresh cycle for that long, then comes back to the menu |
+| Test fields | Plain grey, white, red, green, blue and black fields for spotting retention |
+| White only 1 hour | A plain white field, the pattern display makers recommend |
+| Brightness | 100, 75, 50 or 25 % |
+| Noise step | Leaves the flickering noise step out of the refresh cycle when off |
+
+Controls: **stick or B** moves, **trigger or A** selects. While a pattern runs, trigger or A skips to the next
+pattern and B goes back to the menu. The menu closes the app by itself after three idle minutes.
 
 ## What it can and can't do
 
@@ -41,19 +68,22 @@ Sources: [Wikipedia: Image persistence](https://en.wikipedia.org/wiki/Image_pers
 - The default `wash` mode only fades slowly between colours. `noise` flickers at pixel level, and `bars` moves
   slowly. **Do not look at the noise pattern if you are sensitive to flicker.**
 - You don't have to wear the headset while it runs, as long as its displays stay on when it is off your head.
-- It always stops by itself (30 minutes by default, 24 hours at most), so it can't become a static image itself.
+- It always stops by itself (4 hours at most from the menu, 24 from the command line), and the menu closes when
+  left alone, so the tool can't become a static image itself.
 
-## Use
+## Command line
+
+The same program also runs from a terminal, without the menu:
 
 ```
-vr-pixel-refresher                       # wash: colour fades, noise, bars, repeating, for 30 minutes
-vr-pixel-refresher --mode test           # uniform fields; trigger steps to the next one
+vr-pixel-refresher --mode wash --minutes 60    # the refresh cycle for an hour
+vr-pixel-refresher --mode test                 # uniform fields; trigger steps to the next one
 vr-pixel-refresher --mode noise --minutes 10
-vr-pixel-refresher --brightness 0.5
-vr-pixel-refresher --probe               # print what the OpenXR runtime reports, show nothing
+vr-pixel-refresher --mode wash --no-noise --brightness 0.5
+vr-pixel-refresher --probe                     # print what the OpenXR runtime reports, show nothing
 ```
 
-Controls: trigger or A = next pattern, menu or B = quit. Ctrl+C in the terminal also quits.
+With `--mode`, B quits. Ctrl+C in the terminal also quits.
 
 ## Build
 
@@ -64,6 +94,7 @@ Needs a C++17 compiler, CMake 3.20+, Ninja, the Vulkan headers and loader, `glsl
 cmake -S . -B build -G Ninja
 cmake --build build
 ./build/bin/vr-pixel-refresher --probe
+./build/bin/vr-pixel-refresher           # opens the menu
 ```
 
 The binary and `libopenxr_loader.so.1` end up in `build/bin/` and must stay together.
@@ -71,7 +102,8 @@ The binary and `libopenxr_loader.so.1` end up in `build/bin/` and must stay toge
 ## How it works
 
 OpenXR with Vulkan (`XR_KHR_vulkan_enable2`), no window. Each eye gets one full-screen triangle; a small fragment
-shader draws the pattern. The layer is submitted in head-locked (`VIEW`) space, so the compositor has nothing to
+shader draws the pattern. The menu is a quad layer drawn with the same triangle and scissor rectangles, using a
+public-domain 8x8 bitmap font (`third_party/font8x8_basic.h`). The layer is submitted in head-locked (`VIEW`) space, so the compositor has nothing to
 reproject and the field stays glued to the display.
 
 The runtime still applies its lens distortion, so panel pixels outside the visible lens area are not reached.
