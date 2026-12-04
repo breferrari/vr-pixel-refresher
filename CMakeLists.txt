@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(vr-pixel-refresher VERSION 0.2.2 LANGUAGES C CXX)
+project(vr-pixel-refresher VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -44,10 +44,9 @@ target_compile_definitions(vr-pixel-refresher PRIVATE APP_VERSION="${PROJECT_VER
 target_compile_options(vr-pixel-refresher PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 target_link_libraries(vr-pixel-refresher PRIVATE OpenXR::openxr_loader Vulkan::Vulkan)
 
+# The binary and the loader end up side by side in build/bin, and the binary
+# looks for the loader next to itself. scripts/make-release.sh packs them from there.
 set_target_properties(vr-pixel-refresher PROPERTIES
-  BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN"
+  BUILD_RPATH "$ORIGIN"
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set_target_properties(openxr_loader PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-
-install(TARGETS vr-pixel-refresher RUNTIME DESTINATION bin)
-install(FILES $<TARGET_FILE:openxr_loader> $<TARGET_SONAME_FILE:openxr_loader> DESTINATION bin)

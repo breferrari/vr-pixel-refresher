@@ -6,7 +6,7 @@
 Needs rsvg-convert. Writes the Steam library images to art/ (cover, wide, hero, logo, icon) and the pictures for the README and
 GitHub to docs/ (social.png, cycle.png).
 """
-import os, subprocess, tempfile
+import os, subprocess
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FONT = "font-family='Noto Sans, DejaVu Sans, sans-serif'"
@@ -57,7 +57,9 @@ ARTS = {
 
 
 def cycle(w, h):
-    """The refresh cycle as a strip: one block per step, as wide as the step is long."""
+    """The refresh cycle as a strip: one block per step, as wide as the step is long.
+
+    The steps repeat kWash in src/main.cpp; README.md describes them too. Change all three together."""
     import random
     steps = [("white", 30, "#f2f2f2"), ("black", 6, "#000000"), ("white", 30, "#f2f2f2"), ("red", 6, "#ff2a2a"),
              ("green", 6, "#1fd655"), ("blue", 6, "#2a55ff"), ("white", 30, "#f2f2f2"), ("noise", 12, None),
@@ -104,11 +106,5 @@ for folder, arts in (("art", ARTS), ("docs", DOCS)):
     os.makedirs(os.path.join(ROOT, folder), exist_ok=True)
     for name, (w, h, body) in arts.items():
         svg = f"<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'>{body(w, h)}</svg>"
-        with tempfile.NamedTemporaryFile("w", suffix=".svg", delete=False) as f:
-            f.write(svg)
-        try:
-            subprocess.run(["rsvg-convert", "-w", str(w), "-h", str(h), "-o", os.path.join(ROOT, folder, name), f.name],
-                           check=True)
-        finally:
-            os.unlink(f.name)
+        subprocess.run(["rsvg-convert", "-o", os.path.join(ROOT, folder, name)], input=svg.encode(), check=True)
         print(folder + "/" + name)

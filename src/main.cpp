@@ -19,7 +19,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -104,13 +103,13 @@ struct Options {
     Program program = Program::Wash;
     double minutes = 30.0;
     float brightness = 1.0f;
-    bool noise = true;
+    bool noise = true;    // keep the noise step in the wash cycle
     bool probe = false;
     bool direct = false;  // a mode was given on the command line: no menu
-    bool minutesSet = false;
 };
 
 static const double kMaxMinutes = 1440.0;
+static const double kTestMinutes = 10.0;
 
 static void usage() {
     puts("vr-pixel-refresher " APP_VERSION "\n"
@@ -132,7 +131,7 @@ static void usage() {
          "  --probe          print what the OpenXR runtime reports and exit (shows nothing)\n"
          "\n"
          "Controls\n"
-         "  menu:     stick or D-pad = move, trigger or A = select\n"
+         "  menu:     stick or D-pad = move and change a value, trigger or A = select\n"
          "  running:  trigger or A = next pattern, B = back (to the menu, or quit with --mode)\n"
          "  Ctrl+C in the terminal also quits.\n"
          "\n"
@@ -142,6 +141,7 @@ static void usage() {
 
 static Options parseArgs(int argc, char** argv) {
     Options o;
+    bool minutesSet = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto value = [&]() -> std::string {
@@ -167,15 +167,15 @@ static Options parseArgs(int argc, char** argv) {
             else fail("unknown mode: " + m);
             o.direct = true;
         } else if (a == "--minutes") {
-            o.minutes = std::clamp(atof(value().c_str()), 0.05, kMaxMinutes);
-            o.minutesSet = true;
+            o.minutes = atof(value().c_str());  // startProgram keeps it within limits
+            minutesSet = true;
         } else if (a == "--brightness") {
             o.brightness = std::clamp((float)atof(value().c_str()), 0.1f, 1.0f);
         } else {
             fail("unknown option: " + a + " (try --help)");
         }
     }
-    if (o.program == Program::Test && !o.minutesSet) o.minutes = 10.0;
+    if (o.program == Program::Test && !minutesSet) o.minutes = kTestMinutes;
     return o;
 }
 
@@ -187,11 +187,9 @@ struct Rgb {
 
 struct Push {  // must match shaders/pattern.frag
     float color[4];
-    float color2[4];
     float time;
     int32_t mode;
-    int32_t frame;
-    float bandPx;
+    uint32_t seed;
 };
 
 enum Mode { kSolid = 0, kNoise = 1, kBars = 2 };
@@ -208,6 +206,9 @@ static const Rgb kBlack{0, 0, 0};
 // Weighted towards plain white, which is what display makers recommend for
 // LCD image persistence (white, or white alternating with black). The noise,
 // bars and primaries add variety; the grey at the end is for checking progress.
+//
+// This sequence is drawn again in scripts/make-art.py (docs/cycle.png) and
+// described in README.md ("Why these patterns"): change all three together.
 static const std::vector<Phase> kWash = {
     {"white", kSolid, {1, 1, 1}, 30}, {"black", kSolid, {0, 0, 0}, 6},
     {"white", kSolid, {1, 1, 1}, 30}, {"red", kSolid, {1, 0, 0}, 6},
@@ -232,6 +233,15 @@ static float srgbToLinear(float v) {
     return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
 }
 
+static uint32_t hash32(uint32_t x) {  // same mixer as the shader's
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x;
+}
+
 // ---------------------------------------------------------------- menu
 
 // The menu is a flat panel floating in front of the user. It is a static
@@ -240,14 +250,59 @@ static float srgbToLinear(float v) {
 static const uint32_t kMenuW = 1280, kMenuH = 960;
 static const double kMenuIdleSeconds = 180.0;
 // A strip of text shown for a few seconds when a pattern starts, so it is
-// clear that something is running and how to get out.
+// clear that something is running and how to get out. It uses the top of the
+// menu's image.
 static const uint32_t kBannerH = 176;
 static const double kBannerSeconds = 8.0;
 
-enum class Item { Wash30, Wash60, Wash120, Wash240, Test, White60, Noise30, Brightness, Noise, Quit };
-static const Item kItems[] = {Item::Wash30, Item::Wash60,  Item::Wash120,    Item::Wash240, Item::Test,
-                              Item::White60, Item::Noise30, Item::Brightness, Item::Noise,   Item::Quit};
-static const int kItemCount = (int)(sizeof(kItems) / sizeof(kItems[0]));
+struct Panel {  // how a part of the menu image is placed in the room
+    uint32_t heightPx;
+    float widthMetres;
+    float y;  // metres above eye level
+};
+static const Panel kMenuPanel{kMenuH, 1.4f, 0.0f};
+static const Panel kBannerPanel{kBannerH, 1.0f, -0.25f};
+
+static const Rgb kPanelBg{0.06f, 0.07f, 0.09f}, kText{0.62f, 0.64f, 0.68f}, kDim{0.36f, 0.38f, 0.42f};
+static const Rgb kAccent{0.20f, 0.52f, 0.60f}, kOnAccent{0.02f, 0.03f, 0.04f}, kWarn{0.72f, 0.52f, 0.22f};
+
+// What "Start" runs is put together from three settings.
+struct PatternChoice {
+    const char* label;  // in the menu
+    const char* title;  // on the banner
+    Program program;
+    bool noise;     // keep the noise step (wash only)
+    bool flickers;  // show the warning
+};
+static const PatternChoice kPatterns[] = {
+    {"Mixed (recommended)", "Mixed refresh", Program::Wash, true, true},
+    {"Mixed, no noise", "Mixed refresh, no noise", Program::Wash, false, false},
+    {"White only", "White only", Program::White, false, false},
+    {"Noise only", "Noise only", Program::Noise, true, true},
+};
+struct DurationChoice {
+    const char* label;
+    double minutes;
+};
+static const DurationChoice kDurations[] = {{"30 minutes", 30}, {"1 hour", 60}, {"2 hours", 120}, {"4 hours", 240}};
+static const float kBrightnessLevels[] = {1.0f, 0.75f, 0.5f, 0.25f};
+
+template <class T, size_t N>
+static constexpr int countOf(const T (&)[N]) {
+    return (int)N;
+}
+
+enum class Row { Pattern, Duration, Brightness, Start, Test, Quit };
+struct RowDef {
+    Row row;
+    int y;  // where its text starts on the menu image
+    const char* label;
+};
+static const RowDef kRows[] = {
+    {Row::Pattern, 200, "Pattern"}, {Row::Duration, 296, "Duration"}, {Row::Brightness, 348, "Brightness"},
+    {Row::Start, 400, "> Start"},   {Row::Test, 512, "Test fields"},  {Row::Quit, 620, "Quit"},
+};
+static const int kStartRow = 3;
 
 // ---------------------------------------------------------------- app
 
@@ -266,14 +321,16 @@ struct App {
     XrSession session = XR_NULL_HANDLE;
     XrSpace viewSpace = XR_NULL_HANDLE, localSpace = XR_NULL_HANDLE;
     XrSessionState state = XR_SESSION_STATE_UNKNOWN;
-    bool running = false;        // the session is running
-    bool exitRequested = false;
+    bool running = false;  // the session is running
 
     XrActionSet actionSet = XR_NULL_HANDLE;
-    XrAction selectAction = XR_NULL_HANDLE, backAction = XR_NULL_HANDLE, moveAction = XR_NULL_HANDLE;
+    XrAction selectAction = XR_NULL_HANDLE, backAction = XR_NULL_HANDLE;
     XrAction upAction = XR_NULL_HANDLE, downAction = XR_NULL_HANDLE;
+    XrAction leftAction = XR_NULL_HANDLE, rightAction = XR_NULL_HANDLE;
+    XrAction stickYAction = XR_NULL_HANDLE, stickXAction = XR_NULL_HANDLE;
+    int stickYLatch = 0, stickXLatch = 0;  // -1, 0, +1: where the stick was, for edge detection
     bool hasFrameController = false;
-    int stickLatch = 0;  // -1, 0, +1: where the stick was last time, for edge detection
+    bool hasRefreshRate = false;
 
     VkInstance vkInstance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -292,10 +349,12 @@ struct App {
     std::vector<XrViewConfigurationView> viewConfigs;
     std::vector<Target> eyes;
     Target menuTarget;
+    std::vector<XrSwapchain> acquired;  // images taken this frame, to give back
 
-    // what is on screen
+    // menu state
     bool inMenu = true;
-    int menuIndex = 0;
+    int menuIndex = kStartRow;
+    int patternIndex = 0, durationIndex = 0, brightnessIndex = 0;
     double menuSince = 0;  // last time the user did something in the menu
 
     // pattern state
@@ -307,18 +366,16 @@ struct App {
     double lastReport = 0;
     Rgb fadeFrom = kBlack;
     Rgb lastColor = kBlack;
+
     int32_t frameCount = 0;
-    std::vector<XrSwapchain> acquired;  // images taken this frame, to give back
-    bool hasRefreshRate = false;
-    float refreshRate = 0;       // what the runtime reports, 0 if unknown
-    double renderSeconds = 0;    // time between the first and the last rendered frame
-    double firstFrameAt = -1;
+    double firstFrameAt = -1, lastFrameAt = 0;
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
 
     double now() const {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
     float encode(float v) const { return srgbFormat ? srgbToLinear(v) : v; }
+    Push solidPush(Rgb c) const { return Push{{encode(c.r), encode(c.g), encode(c.b), 1.0f}, 0.0f, kSolid, 0}; }
 
     void createInstance();
     void probe();
@@ -330,6 +387,7 @@ struct App {
     void createPipeline();
     void logProfiles();
     void pollEvents();
+    int stickStep(XrAction action, int& latch);
     void pollActions();
 
     void startProgram(Program p, double minutes, const std::string& title);
@@ -337,14 +395,16 @@ struct App {
     void nextPhase(double t, bool byUser);
     Push currentPush(double t);
 
-    std::string itemLabel(Item it) const;
-    void activate(Item it);
+    std::string rowValue(Row row) const;
+    void changeValue(Row row, int delta);
+    void activate(Row row);
     void moveMenu(int delta);
 
     void beginDrawing();
-    void draw(Target& target, const std::function<void()>& body);
+    void beginTarget(const Target& target);
+    void endTarget();
     void finishDrawing();
-    void pushSolid(Rgb c);
+    void push(const Push& p);
     void fillRect(const Target& t, int x, int y, int w, int h);
     void drawText(const Target& t, int x, int y, int scale, const std::string& s);
     void drawMenu();
@@ -516,64 +576,72 @@ void App::createActions() {
     };
     makeAction("select", "Select / next pattern", XR_ACTION_TYPE_BOOLEAN_INPUT, &selectAction);
     makeAction("back", "Back to menu", XR_ACTION_TYPE_BOOLEAN_INPUT, &backAction);
-    makeAction("move", "Move up and down (stick)", XR_ACTION_TYPE_FLOAT_INPUT, &moveAction);
     makeAction("up", "Move up", XR_ACTION_TYPE_BOOLEAN_INPUT, &upAction);
     makeAction("down", "Move down", XR_ACTION_TYPE_BOOLEAN_INPUT, &downAction);
+    makeAction("left", "Previous value", XR_ACTION_TYPE_BOOLEAN_INPUT, &leftAction);
+    makeAction("right", "Next value", XR_ACTION_TYPE_BOOLEAN_INPUT, &rightAction);
+    makeAction("stick_y", "Move up and down (stick)", XR_ACTION_TYPE_FLOAT_INPUT, &stickYAction);
+    makeAction("stick_x", "Change a value (stick)", XR_ACTION_TYPE_FLOAT_INPUT, &stickXAction);
 
-    auto path = [&](const char* s) {
-        XrPath p = XR_NULL_PATH;
-        XR(xrStringToPath(instance, s, &p));
-        return p;
+    struct Bind {
+        XrAction action;
+        const char* hand;  // "left", "right" or "both"
+        const char* input;
     };
-    struct Binding {
-        const char* profile;
-        std::vector<const char*> select, back, move, up, down;
+    struct Profile {
+        const char* name;
+        std::vector<Bind> binds;
     };
-    std::vector<Binding> bindings = {
+    std::vector<Profile> profiles = {
         // Two buttons only: "menu" walks down the list in the menu and goes back while a pattern runs.
         {"/interaction_profiles/khr/simple_controller",
-         {"/user/hand/left/input/select/click", "/user/hand/right/input/select/click"},
-         {"/user/hand/left/input/menu/click", "/user/hand/right/input/menu/click"},
-         {},
-         {},
-         {"/user/hand/left/input/menu/click", "/user/hand/right/input/menu/click"}},
+         {{selectAction, "both", "select/click"}, {backAction, "both", "menu/click"}, {downAction, "both", "menu/click"}}},
         {"/interaction_profiles/valve/index_controller",
-         {"/user/hand/left/input/trigger/click", "/user/hand/right/input/trigger/click",
-          "/user/hand/left/input/a/click", "/user/hand/right/input/a/click"},
-         {"/user/hand/left/input/b/click", "/user/hand/right/input/b/click"},
-         {"/user/hand/left/input/thumbstick/y", "/user/hand/right/input/thumbstick/y"},
-         {},
-         {}},
+         {{selectAction, "both", "trigger/click"},
+          {selectAction, "both", "a/click"},
+          {backAction, "both", "b/click"},
+          {stickYAction, "both", "thumbstick/y"},
+          {stickXAction, "both", "thumbstick/x"}}},
         {"/interaction_profiles/oculus/touch_controller",
-         {"/user/hand/left/input/trigger/value", "/user/hand/right/input/trigger/value",
-          "/user/hand/right/input/a/click", "/user/hand/left/input/x/click"},
-         {"/user/hand/right/input/b/click", "/user/hand/left/input/y/click", "/user/hand/left/input/menu/click"},
-         {"/user/hand/left/input/thumbstick/y", "/user/hand/right/input/thumbstick/y"},
-         {},
-         {}},
+         {{selectAction, "both", "trigger/value"},
+          {selectAction, "right", "a/click"},
+          {selectAction, "left", "x/click"},
+          {backAction, "right", "b/click"},
+          {backAction, "left", "y/click"},
+          {backAction, "left", "menu/click"},
+          {stickYAction, "both", "thumbstick/y"},
+          {stickXAction, "both", "thumbstick/x"}}},
     };
+    // Only valid when its extension is enabled.
     if (hasFrameController)
-        bindings.push_back({"/interaction_profiles/valve/frame_controller",
-                            {"/user/hand/left/input/trigger/click", "/user/hand/right/input/trigger/click",
-                             "/user/hand/right/input/a/click"},
-                            {"/user/hand/right/input/b/click"},
-                            {"/user/hand/left/input/thumbstick/y", "/user/hand/right/input/thumbstick/y"},
-                            {"/user/hand/left/input/dpad_up/click"},
-                            {"/user/hand/left/input/dpad_down/click"}});
+        profiles.push_back({"/interaction_profiles/valve/frame_controller",
+                            {{selectAction, "both", "trigger/click"},
+                             {selectAction, "right", "a/click"},
+                             {backAction, "right", "b/click"},
+                             {stickYAction, "both", "thumbstick/y"},
+                             {stickXAction, "both", "thumbstick/x"},
+                             {upAction, "left", "dpad_up/click"},
+                             {downAction, "left", "dpad_down/click"},
+                             {leftAction, "left", "dpad_left/click"},
+                             {rightAction, "left", "dpad_right/click"}}});
 
-    for (auto& b : bindings) {
+    auto path = [&](const std::string& s) {
+        XrPath p = XR_NULL_PATH;
+        XR(xrStringToPath(instance, s.c_str(), &p));
+        return p;
+    };
+    for (auto& profile : profiles) {
         std::vector<XrActionSuggestedBinding> list;
-        for (auto p : b.select) list.push_back({selectAction, path(p)});
-        for (auto p : b.back) list.push_back({backAction, path(p)});
-        for (auto p : b.move) list.push_back({moveAction, path(p)});
-        for (auto p : b.up) list.push_back({upAction, path(p)});
-        for (auto p : b.down) list.push_back({downAction, path(p)});
+        for (auto& b : profile.binds)
+            for (const char* hand : {"left", "right"})
+                if (!strcmp(b.hand, "both") || !strcmp(b.hand, hand))
+                    list.push_back({b.action, path(std::string("/user/hand/") + hand + "/input/" + b.input)});
         XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
-        sb.interactionProfile = path(b.profile);
+        sb.interactionProfile = path(profile.name);
         sb.suggestedBindings = list.data();
         sb.countSuggestedBindings = (uint32_t)list.size();
         XrResult r = xrSuggestInteractionProfileBindings(instance, &sb);
-        if (XR_FAILED(r)) logf("note: runtime refused bindings for %s (%d)", b.profile, r);
+        if (XR_FAILED(r)) logf("note: runtime refused bindings for %s (%d)", profile.name, r);
     }
 }
 
@@ -606,8 +674,8 @@ void App::createSession() {
 
     // The refresh rate is the user's and the system's choice: it is only
     // reported here, never changed.
-    if (hasRefreshRate && XR_SUCCEEDED(xrGetDisplayRefreshRateFB(session, &refreshRate)))
-        logf("refresh rate: %.0f Hz", refreshRate);
+    float hz = 0;
+    if (hasRefreshRate && XR_SUCCEEDED(xrGetDisplayRefreshRateFB(session, &hz))) logf("refresh rate: %.0f Hz", hz);
 }
 
 Target App::createTarget(uint32_t width, uint32_t height) {
@@ -806,7 +874,6 @@ void App::pollEvents() {
             }
         } else if (ev.type == XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
             auto* e = (XrEventDataDisplayRefreshRateChangedFB*)&ev;
-            refreshRate = e->toDisplayRefreshRate;
             logf("refresh rate: %.0f Hz -> %.0f Hz", e->fromDisplayRefreshRate, e->toDisplayRefreshRate);
         } else if (ev.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
             logProfiles();
@@ -815,6 +882,22 @@ void App::pollEvents() {
         }
         ev = {XR_TYPE_EVENT_DATA_BUFFER};
     }
+}
+
+// A stick counts once per push: it has to come back to the middle first.
+// Returns -1, 0 or +1.
+int App::stickStep(XrAction action, int& latch) {
+    XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+    gi.action = action;
+    XrActionStateFloat s{XR_TYPE_ACTION_STATE_FLOAT};
+    if (XR_FAILED(xrGetActionStateFloat(session, &gi, &s)) || !s.isActive) return 0;
+    int where = s.currentState > 0.6f ? 1 : s.currentState < -0.6f ? -1 : 0;
+    if (where != 0 && latch == 0) {
+        latch = where;
+        return where;
+    }
+    if (std::fabs(s.currentState) < 0.3f) latch = 0;
+    return 0;
 }
 
 void App::pollActions() {
@@ -834,39 +917,18 @@ void App::pollActions() {
     };
     bool select = pressed(selectAction);
     bool back = pressed(backAction);
-
-    // The stick counts once per push: it has to come back to the middle first.
-    int stick = 0;
-    {
-        XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
-        gi.action = moveAction;
-        XrActionStateFloat s{XR_TYPE_ACTION_STATE_FLOAT};
-        if (XR_SUCCEEDED(xrGetActionStateFloat(session, &gi, &s)) && s.isActive) {
-            int where = s.currentState > 0.6f ? 1 : s.currentState < -0.6f ? -1 : 0;
-            bool centred = std::fabs(s.currentState) < 0.3f;
-            if (where != 0 && stickLatch == 0) {
-                stick = where;
-                stickLatch = where;
-            } else if (centred) {
-                stickLatch = 0;
-            }
-        }
-    }
+    int vertical = stickStep(stickYAction, stickYLatch) + (pressed(upAction) ? 1 : 0) - (pressed(downAction) ? 1 : 0);
+    int sideways = stickStep(stickXAction, stickXLatch) + (pressed(rightAction) ? 1 : 0) - (pressed(leftAction) ? 1 : 0);
 
     if (inMenu) {
-        if (stick > 0 || pressed(upAction)) moveMenu(-1);  // stick up = up the list
-        if (stick < 0 || pressed(downAction)) moveMenu(+1);
-        if (select) {
-            menuSince = now();
-            activate(kItems[menuIndex]);
-        }
-    } else {
-        if (back) {
-            if (opt.direct) g_quit = 1;
-            else stopProgram("back to the menu");
-        } else if (select) {
-            nextPhase(now(), true);
-        }
+        if (vertical > 0) moveMenu(-1);  // up = up the list
+        if (vertical < 0) moveMenu(+1);
+        if (sideways != 0) changeValue(kRows[menuIndex].row, sideways > 0 ? 1 : -1);
+        if (select) activate(kRows[menuIndex].row);
+    } else if (back) {
+        stopProgram("back");
+    } else if (select) {
+        nextPhase(now(), true);
     }
 }
 
@@ -890,14 +952,19 @@ void App::startProgram(Program p, double minutes, const std::string& title) {
     phaseStart = runStart = lastReport = t;
     runLimit = std::clamp(minutes, 0.05, kMaxMinutes) * 60.0;
     fadeFrom = lastColor = kBlack;
-    logf("start: %s for %.1f minutes, brightness %.0f%%%s", phases[0].name, runLimit / 60.0,
-         opt.brightness * 100.0f, (p == Program::Wash && !opt.noise) ? ", no noise" : "");
+    logf("start: %s, %.1f minutes, brightness %.0f%%", title.c_str(), runLimit / 60.0, opt.brightness * 100.0f);
 }
 
+// The one place that decides what comes after a pattern: back to the menu,
+// or the end of the app when it was started with --mode.
 void App::stopProgram(const char* why) {
     logf("stop: %s after %.1f minutes", why, (now() - runStart) / 60.0);
-    inMenu = true;
-    menuSince = now();
+    if (opt.direct) {
+        g_quit = 1;
+    } else {
+        inMenu = true;
+        menuSince = now();
+    }
 }
 
 void App::nextPhase(double t, bool byUser) {
@@ -928,68 +995,65 @@ Push App::currentPush(double t) {
         lastColor = {0.5f, 0.5f, 0.5f};  // what noise and bars average out to
     }
 
-    Push p{};
-    p.color[0] = encode(c.r * opt.brightness);
-    p.color[1] = encode(c.g * opt.brightness);
-    p.color[2] = encode(c.b * opt.brightness);
-    p.color[3] = 1.0f;
-    p.color2[3] = 1.0f;  // bars: second colour is black
+    float b = opt.brightness;
+    Push p = solidPush({c.r * b, c.g * b, c.b * b});
     p.time = (float)local;
     p.mode = ph->mode;
-    p.frame = frameCount;
-    p.bandPx = 512.0f;
+    p.seed = hash32((uint32_t)frameCount);
     return p;
 }
 
 // ------------------------------------------------------------ menu logic
 
-std::string App::itemLabel(Item it) const {
-    char buf[64];
-    switch (it) {
-        case Item::Wash30: return "Refresh   30 minutes";
-        case Item::Wash60: return "Refresh   1 hour";
-        case Item::Wash120: return "Refresh   2 hours";
-        case Item::Wash240: return "Refresh   4 hours";
-        case Item::Test: return "Test fields (look for retention)";
-        case Item::White60: return "White only   1 hour";
-        case Item::Noise30: return "Noise only (flicker)   30 minutes";
-        case Item::Brightness:
-            snprintf(buf, sizeof(buf), "Brightness: %d%%", (int)std::lround(opt.brightness * 100.0f));
-            return buf;
-        case Item::Noise: return opt.noise ? "Noise step: on" : "Noise step: off";
-        case Item::Quit: return "Quit";
+std::string App::rowValue(Row row) const {
+    switch (row) {
+        case Row::Pattern: return kPatterns[patternIndex].label;
+        case Row::Duration: return kDurations[durationIndex].label;
+        case Row::Brightness:
+            return std::to_string((int)std::lround(kBrightnessLevels[brightnessIndex] * 100.0f)) + "%";
+        default: return "";
     }
-    return "";
 }
 
-void App::activate(Item it) {
-    switch (it) {
-        case Item::Wash30: startProgram(Program::Wash, 30, "Refresh, 30 minutes"); break;
-        case Item::Wash60: startProgram(Program::Wash, 60, "Refresh, 1 hour"); break;
-        case Item::Wash120: startProgram(Program::Wash, 120, "Refresh, 2 hours"); break;
-        case Item::Wash240: startProgram(Program::Wash, 240, "Refresh, 4 hours"); break;
-        case Item::Test: startProgram(Program::Test, 10, "Test fields"); break;
-        case Item::White60: startProgram(Program::White, 60, "White only, 1 hour"); break;
-        case Item::Noise30: startProgram(Program::Noise, 30, "Noise only, 30 minutes"); break;
-        case Item::Brightness:
-            opt.brightness = opt.brightness > 0.9f ? 0.75f : opt.brightness > 0.6f ? 0.5f
-                             : opt.brightness > 0.4f ? 0.25f : 1.0f;
+void App::changeValue(Row row, int delta) {
+    auto step = [&](int& index, int count) { index = (index + delta + count) % count; };
+    switch (row) {
+        case Row::Pattern: step(patternIndex, countOf(kPatterns)); break;
+        case Row::Duration: step(durationIndex, countOf(kDurations)); break;
+        case Row::Brightness: step(brightnessIndex, countOf(kBrightnessLevels)); break;
+        default: return;
+    }
+    menuSince = now();
+}
+
+void App::activate(Row row) {
+    menuSince = now();
+    opt.brightness = kBrightnessLevels[brightnessIndex];
+    switch (row) {
+        case Row::Start: {
+            const PatternChoice& pattern = kPatterns[patternIndex];
+            const DurationChoice& duration = kDurations[durationIndex];
+            opt.noise = pattern.noise;
+            startProgram(pattern.program, duration.minutes, std::string(pattern.title) + ", " + duration.label);
             break;
-        case Item::Noise: opt.noise = !opt.noise; break;
-        case Item::Quit: g_quit = 1; break;
+        }
+        case Row::Test: startProgram(Program::Test, kTestMinutes, "Test fields"); break;
+        case Row::Quit: g_quit = 1; break;
+        default: changeValue(row, +1); break;  // a setting: select steps through its values
     }
 }
 
 void App::moveMenu(int delta) {
-    menuIndex = (menuIndex + delta + kItemCount) % kItemCount;
+    menuIndex = (menuIndex + delta + countOf(kRows)) % countOf(kRows);
     menuSince = now();
 }
 
 // ------------------------------------------------------------ drawing
 
 // All drawing of one frame goes into a single command buffer: beginDrawing,
-// any number of draw() calls, then finishDrawing, which submits once, waits
-// for the GPU and hands the images back to the runtime.
+// then beginTarget / endTarget around the drawing for each swapchain, then
+// finishDrawing, which submits once, waits for the GPU and hands the images
+// back to the runtime.
 void App::beginDrawing() {
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -997,9 +1061,7 @@ void App::beginDrawing() {
     acquired.clear();
 }
 
-// Acquires the next image of a swapchain and runs `body` inside a render pass
-// on it, with the pipeline bound.
-void App::draw(Target& target, const std::function<void()>& body) {
+void App::beginTarget(const Target& target) {
     uint32_t index = 0;
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     XR(xrAcquireSwapchainImage(target.handle, &ai, &index));
@@ -1018,9 +1080,9 @@ void App::draw(Target& target, const std::function<void()>& body) {
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-    body();
-    vkCmdEndRenderPass(cmd);
 }
+
+void App::endTarget() { vkCmdEndRenderPass(cmd); }
 
 void App::finishDrawing() {
     VK(vkEndCommandBuffer(cmd));
@@ -1037,13 +1099,7 @@ void App::finishDrawing() {
     acquired.clear();
 }
 
-void App::pushSolid(Rgb c) {
-    Push p{};
-    p.color[0] = encode(c.r);
-    p.color[1] = encode(c.g);
-    p.color[2] = encode(c.b);
-    p.color[3] = 1.0f;
-    p.mode = kSolid;
+void App::push(const Push& p) {
     vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push), &p);
 }
 
@@ -1078,52 +1134,57 @@ void App::drawText(const Target& t, int x, int y, int scale, const std::string& 
 
 void App::drawMenu() {
     const Target& t = menuTarget;
-    const Rgb bg{0.06f, 0.07f, 0.09f}, text{0.62f, 0.64f, 0.68f}, dim{0.36f, 0.38f, 0.42f};
-    const Rgb accent{0.20f, 0.52f, 0.60f}, onAccent{0.02f, 0.03f, 0.04f};
+    const int rowScale = 4, noteScale = 3, left = 72, valueLeft = 472;
 
-    pushSolid(bg);
+    push(solidPush(kPanelBg));
     fillRect(t, 0, 0, t.width, t.height);
 
-    pushSolid(accent);
+    push(solidPush(kAccent));
     drawText(t, 64, 56, 6, "VR PIXEL REFRESHER");
     fillRect(t, 64, 124, 864, 4);
 
-    const int top = 168, lineH = 54, scale = 4;
-    for (int i = 0; i < kItemCount; i++) {
-        int y = top + i * lineH;
+    for (int i = 0; i < countOf(kRows); i++) {
+        const RowDef& row = kRows[i];
         if (i == menuIndex) {
-            pushSolid(accent);
-            fillRect(t, 48, y - 12, t.width - 96, lineH - 4);
-            pushSolid(onAccent);
+            push(solidPush(kAccent));
+            fillRect(t, 48, row.y - 10, t.width - 96, 52);
+            push(solidPush(kOnAccent));
         } else {
-            pushSolid(text);
+            push(solidPush(kText));
         }
-        drawText(t, 72, y, scale, itemLabel(kItems[i]));
+        drawText(t, left, row.y, rowScale, row.label);
+        drawText(t, valueLeft, row.y, rowScale, rowValue(row.row));
     }
 
-    pushSolid(dim);
-    int y = top + kItemCount * lineH + 28;
-    drawText(t, 64, y, 3, "Stick or arrows: move    Trigger or A: select");
-    drawText(t, 64, y + 36, 3, "While running:  Trigger = next   B = menu");
-    drawText(t, 64, y + 88, 3, "Noise flickers. Avoid it, and turn the step off,");
-    drawText(t, 64, y + 124, 3, "if flicker bothers you. No need to wear the headset.");
+    if (kPatterns[patternIndex].flickers) {
+        push(solidPush(kWarn));
+        drawText(t, left, 254, noteScale, "Flickers. Pick another if flicker bothers you.");
+    }
 
-    int left = (int)std::ceil(kMenuIdleSeconds - (now() - menuSince));
+    push(solidPush(kDim));
+    drawText(t, 64, 160, noteScale, "REFRESH");
+    drawText(t, 64, 472, noteScale, "CHECK");
+    drawText(t, left, 566, noteScale, "Plain fields for spotting retention");
+    drawText(t, 64, 740, noteScale, "Stick or arrows: move, and change a value");
+    drawText(t, 64, 776, noteScale, "Trigger or A: select      B: back while running");
+    drawText(t, 64, 812, noteScale, "The headset does not need to be on your head.");
+
+    int secondsLeft = std::max(0, (int)std::ceil(kMenuIdleSeconds - (now() - menuSince)));
     char buf[64];
-    snprintf(buf, sizeof(buf), "Closes by itself in %d:%02d", std::max(left, 0) / 60, std::max(left, 0) % 60);
-    drawText(t, 64, (int)t.height - 56, 3, buf);
-    drawText(t, (int)t.width - 64 - 8 * 3 * (int)strlen("v" APP_VERSION), (int)t.height - 56, 3, "v" APP_VERSION);
+    snprintf(buf, sizeof(buf), "Closes by itself in %d:%02d", secondsLeft / 60, secondsLeft % 60);
+    drawText(t, 64, (int)t.height - 56, noteScale, buf);
+    const char* version = "v" APP_VERSION;
+    drawText(t, (int)t.width - 64 - 8 * noteScale * (int)strlen(version), (int)t.height - 56, noteScale, version);
 }
 
 void App::drawBanner() {
     const Target& t = menuTarget;
-    pushSolid({0.06f, 0.07f, 0.09f});
+    push(solidPush(kPanelBg));
     fillRect(t, 0, 0, t.width, kBannerH);
-    pushSolid({0.62f, 0.64f, 0.68f});
-    drawText(t, 48, 32, 5, runTitle);
-    pushSolid({0.36f, 0.38f, 0.42f});
-    drawText(t, 48, 104, 3, phases.size() > 1 ? "Trigger or A: next pattern      B: back"
-                                             : "B: back");
+    push(solidPush(kText));
+    drawText(t, 48, 36, 4, runTitle);
+    push(solidPush(kDim));
+    drawText(t, 48, 104, 3, phases.size() > 1 ? "Trigger or A: next pattern      B: back" : "B: back");
 }
 
 // ------------------------------------------------------------ frame loop
@@ -1142,6 +1203,7 @@ void App::frame() {
     uint32_t layerCount = 0;
 
     if (fs.shouldRender) {
+        double t = now();
         std::vector<XrView> views(eyes.size(), {XR_TYPE_VIEW});
         XrViewState vs{XR_TYPE_VIEW_STATE};
         XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
@@ -1151,21 +1213,16 @@ void App::frame() {
         uint32_t n = 0;
         XR(xrLocateViews(session, &li, &vs, (uint32_t)views.size(), &n, views.data()));
 
-        Push push{};
-        if (inMenu) {
-            push.color[3] = 1.0f;  // black behind the menu
-            push.mode = kSolid;
-        } else {
-            push = currentPush(now());
-        }
+        // Behind the menu the field is black.
+        Push field = inMenu ? solidPush(kBlack) : currentPush(t);
 
         beginDrawing();
         projViews.resize(n, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
         for (uint32_t i = 0; i < n; i++) {
-            draw(eyes[i], [&] {
-                vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push), &push);
-                vkCmdDraw(cmd, 3, 1, 0, 0);
-            });
+            beginTarget(eyes[i]);
+            push(field);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            endTarget();
             projViews[i].pose = views[i].pose;
             if (!(vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) projViews[i].pose.orientation.w = 1.0f;
             projViews[i].fov = views[i].fov;
@@ -1177,29 +1234,26 @@ void App::frame() {
         layer.views = projViews.data();
         layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&layer;
 
-        bool banner = !inMenu && now() - runStart < kBannerSeconds;
-        if (inMenu || banner) {
-            // The banner uses only the top strip of the menu's image.
-            uint32_t h = inMenu ? menuTarget.height : kBannerH;
-            float width = inMenu ? 1.4f : 1.0f;
-            draw(menuTarget, [&] {
-                if (inMenu) drawMenu();
-                else drawBanner();
-            });
+        const Panel* panel = inMenu ? &kMenuPanel : (t - runStart < kBannerSeconds ? &kBannerPanel : nullptr);
+        if (panel) {
+            beginTarget(menuTarget);
+            if (inMenu) drawMenu();
+            else drawBanner();
+            endTarget();
             quad.space = localSpace;
             quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
             quad.subImage.swapchain = menuTarget.handle;
-            quad.subImage.imageRect = {{0, 0}, {(int32_t)menuTarget.width, (int32_t)h}};
+            quad.subImage.imageRect = {{0, 0}, {(int32_t)menuTarget.width, (int32_t)panel->heightPx}};
             quad.pose.orientation.w = 1.0f;
-            quad.pose.position = {0.0f, inMenu ? 0.0f : -0.25f, -1.6f};
-            quad.size = {width, width * (float)h / (float)menuTarget.width};
+            quad.pose.position = {0.0f, panel->y, -1.6f};
+            quad.size = {panel->widthMetres, panel->widthMetres * (float)panel->heightPx / (float)menuTarget.width};
             layers[layerCount++] = (const XrCompositionLayerBaseHeader*)&quad;
         }
         finishDrawing();
+
         frameCount++;
-        double t = now();
         if (firstFrameAt < 0) firstFrameAt = t;
-        renderSeconds = t - firstFrameAt;
+        lastFrameAt = t;
     }
 
     XrFrameEndInfo fei{XR_TYPE_FRAME_END_INFO};
@@ -1215,22 +1269,21 @@ void App::run() {
     if (opt.direct) startProgram(opt.program, opt.minutes, "Pixel refresh");
     else logf("menu open (closes by itself after %.0f idle seconds)", kMenuIdleSeconds);
 
-    double exitAsked = 0;
+    double exitAsked = -1;  // when the runtime was asked to end the session; -1 = not yet
     while (g_quit != 2) {
         pollEvents();
         if (g_quit == 2) break;
         double t = now();
 
-        if (!inMenu && t - runStart >= runLimit) {
-            if (opt.direct) g_quit = 1;
-            stopProgram("time is up");
+        if (g_quit == 0) {
+            if (!inMenu && t - runStart >= runLimit) {
+                stopProgram("time is up");
+            } else if (inMenu && t - menuSince >= kMenuIdleSeconds) {
+                logf("menu left alone, closing");
+                g_quit = 1;
+            }
         }
-        if (inMenu && !opt.direct && g_quit == 0 && t - menuSince >= kMenuIdleSeconds) {
-            logf("menu left alone, closing");
-            g_quit = 1;
-        }
-        if (g_quit == 1 && !exitRequested) {
-            exitRequested = true;
+        if (g_quit == 1 && exitAsked < 0) {
             exitAsked = t;
             if (!running) break;
             XR(xrRequestExitSession(session));
@@ -1244,12 +1297,13 @@ void App::run() {
                 logf("%.0f of %.0f minutes (%s)", (t - runStart) / 60.0, runLimit / 60.0, stateName(state));
             }
         } else {
-            if (exitRequested && t - exitAsked > 10.0) break;  // the runtime never answered
+            if (exitAsked >= 0 && t - exitAsked > 10.0) break;  // the runtime never answered
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
     }
+    double seconds = lastFrameAt - firstFrameAt;
     logf("done: %d frames in %.1f minutes, %.1f frames per second", frameCount, now() / 60.0,
-         renderSeconds > 0 ? (frameCount - 1) / renderSeconds : 0.0);
+         seconds > 0 ? (frameCount - 1) / seconds : 0.0);
 }
 
 void App::destroy() {

@@ -25,18 +25,30 @@ Run the same line again to update. Uninstall: `bash ~/.local/share/vr-pixel-refr
 
 ## The menu
 
-| Item | What it does |
-|---|---|
-| Refresh 30 minutes / 1 / 2 / 4 hours | Runs the refresh cycle for that long, then comes back to the menu |
-| Test fields | Plain grey, white, red, green, blue and black fields for spotting retention |
-| White only 1 hour | A plain white field, the pattern display makers recommend |
-| Noise only (flicker) 30 minutes | Random on/off subpixels over the whole view, like an untuned TV. Flickers strongly |
-| Brightness | 100, 75, 50 or 25 % |
-| Noise step | Leaves the flickering noise step out of the refresh cycle when off |
+```
+REFRESH
+  Pattern      Mixed (recommended)
+  Duration     30 minutes
+  Brightness   100%
+  > Start
 
-Controls: **stick or D-pad** moves, **trigger or A** selects. While a pattern runs, trigger or A skips to the next
-pattern and B goes back to the menu. A strip of text shows what is running for the first few seconds.
-The menu closes the app by itself after three idle minutes.
+CHECK
+  Test fields
+
+  Quit
+```
+
+| Row | Choices |
+|---|---|
+| Pattern | **Mixed** (the cycle described below), **Mixed, no noise** (the same without the flickering step), **White only** (what display makers recommend), **Noise only** (random on/off subpixels, like an untuned TV; flickers strongly) |
+| Duration | 30 minutes, 1, 2 or 4 hours |
+| Brightness | 100, 75, 50 or 25 % |
+| Start | Runs the chosen pattern, then comes back to the menu |
+| Test fields | Plain grey, white, red, green, blue and black fields for spotting retention |
+
+Controls: **stick or D-pad** moves up and down and changes a value sideways, **trigger or A** selects. While a pattern
+runs, trigger or A skips to the next step and B goes back to the menu. A strip of text shows what is running for the
+first few seconds. The menu closes the app by itself after three idle minutes.
 
 ## What it can and can't do
 
