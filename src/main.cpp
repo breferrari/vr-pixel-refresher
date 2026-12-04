@@ -71,6 +71,11 @@ static PFN_xrCreateVulkanInstanceKHR xrCreateVulkanInstanceKHR = nullptr;
 static PFN_xrGetVulkanGraphicsDevice2KHR xrGetVulkanGraphicsDevice2KHR = nullptr;
 static PFN_xrCreateVulkanDeviceKHR xrCreateVulkanDeviceKHR = nullptr;
 
+// The Steam Frame controllers have their own profile (with a D-pad), which
+// the OpenXR headers do not know yet. Without it SteamVR presents them as
+// Oculus Touch controllers and the D-pad arrives as X and Y.
+static const char* const kFrameControllerExtension = "XR_VALVE_frame_controller_interaction";
+
 // 0 = keep going, 1 = someone asked to quit, 2 = the runtime is done with us
 static volatile std::sig_atomic_t g_quit = 0;
 static void onSignal(int) { g_quit = 1; }
@@ -125,7 +130,7 @@ static void usage() {
          "  --probe          print what the OpenXR runtime reports and exit (shows nothing)\n"
          "\n"
          "Controls\n"
-         "  menu:     stick or B = move, trigger or A = select\n"
+         "  menu:     stick or D-pad = move, trigger or A = select\n"
          "  running:  trigger or A = next pattern, B = back (to the menu, or quit with --mode)\n"
          "  Ctrl+C in the terminal also quits.\n"
          "\n"
@@ -237,9 +242,9 @@ static const double kMenuIdleSeconds = 180.0;
 static const uint32_t kBannerH = 176;
 static const double kBannerSeconds = 8.0;
 
-enum class Item { Wash30, Wash60, Wash120, Wash240, Test, White60, Brightness, Noise, Quit };
-static const Item kItems[] = {Item::Wash30, Item::Wash60,     Item::Wash120, Item::Wash240, Item::Test,
-                              Item::White60, Item::Brightness, Item::Noise,   Item::Quit};
+enum class Item { Wash30, Wash60, Wash120, Wash240, Test, White60, Noise30, Brightness, Noise, Quit };
+static const Item kItems[] = {Item::Wash30, Item::Wash60,  Item::Wash120,    Item::Wash240, Item::Test,
+                              Item::White60, Item::Noise30, Item::Brightness, Item::Noise,   Item::Quit};
 static const int kItemCount = (int)(sizeof(kItems) / sizeof(kItems[0]));
 
 // ---------------------------------------------------------------- app
@@ -264,6 +269,8 @@ struct App {
 
     XrActionSet actionSet = XR_NULL_HANDLE;
     XrAction selectAction = XR_NULL_HANDLE, backAction = XR_NULL_HANDLE, moveAction = XR_NULL_HANDLE;
+    XrAction upAction = XR_NULL_HANDLE, downAction = XR_NULL_HANDLE;
+    bool hasFrameController = false;
     int stickLatch = 0;  // -1, 0, +1: where the stick was last time, for edge detection
 
     VkInstance vkInstance = VK_NULL_HANDLE;
@@ -347,17 +354,20 @@ void App::createInstance() {
     std::vector<XrExtensionProperties> exts(n, {XR_TYPE_EXTENSION_PROPERTIES});
     XR(xrEnumerateInstanceExtensionProperties(nullptr, n, &n, exts.data()));
     bool hasVulkan2 = false;
-    for (auto& e : exts)
+    for (auto& e : exts) {
         if (!strcmp(e.extensionName, XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME)) hasVulkan2 = true;
+        if (!strcmp(e.extensionName, kFrameControllerExtension)) hasFrameController = true;
+    }
     if (!hasVulkan2) fail("the OpenXR runtime does not offer " XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME);
 
-    const char* enabled[] = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
+    std::vector<const char*> enabled = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
+    if (hasFrameController) enabled.push_back(kFrameControllerExtension);
     XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
     strncpy(ci.applicationInfo.applicationName, "vr-pixel-refresher", XR_MAX_APPLICATION_NAME_SIZE - 1);
     ci.applicationInfo.applicationVersion = 1;
     ci.applicationInfo.apiVersion = XR_API_VERSION_1_0;
-    ci.enabledExtensionCount = 1;
-    ci.enabledExtensionNames = enabled;
+    ci.enabledExtensionCount = (uint32_t)enabled.size();
+    ci.enabledExtensionNames = enabled.data();
     XrResult r = xrCreateInstance(&ci, &instance);
     if (XR_FAILED(r)) fail("xrCreateInstance failed (" + std::to_string(r) + "). Is the VR runtime running?");
     g_instance = instance;
@@ -491,8 +501,10 @@ void App::createActions() {
         XR(xrCreateAction(actionSet, &aci, out));
     };
     makeAction("select", "Select / next pattern", XR_ACTION_TYPE_BOOLEAN_INPUT, &selectAction);
-    makeAction("back", "Move down / back to menu", XR_ACTION_TYPE_BOOLEAN_INPUT, &backAction);
-    makeAction("move", "Move up and down", XR_ACTION_TYPE_FLOAT_INPUT, &moveAction);
+    makeAction("back", "Back to menu", XR_ACTION_TYPE_BOOLEAN_INPUT, &backAction);
+    makeAction("move", "Move up and down (stick)", XR_ACTION_TYPE_FLOAT_INPUT, &moveAction);
+    makeAction("up", "Move up", XR_ACTION_TYPE_BOOLEAN_INPUT, &upAction);
+    makeAction("down", "Move down", XR_ACTION_TYPE_BOOLEAN_INPUT, &downAction);
 
     auto path = [&](const char* s) {
         XrPath p = XR_NULL_PATH;
@@ -501,29 +513,47 @@ void App::createActions() {
     };
     struct Binding {
         const char* profile;
-        std::vector<const char*> select, back, move;
+        std::vector<const char*> select, back, move, up, down;
     };
-    const std::vector<Binding> bindings = {
+    std::vector<Binding> bindings = {
+        // Two buttons only: "menu" walks down the list in the menu and goes back while a pattern runs.
         {"/interaction_profiles/khr/simple_controller",
          {"/user/hand/left/input/select/click", "/user/hand/right/input/select/click"},
          {"/user/hand/left/input/menu/click", "/user/hand/right/input/menu/click"},
-         {}},
+         {},
+         {},
+         {"/user/hand/left/input/menu/click", "/user/hand/right/input/menu/click"}},
         {"/interaction_profiles/valve/index_controller",
          {"/user/hand/left/input/trigger/click", "/user/hand/right/input/trigger/click",
           "/user/hand/left/input/a/click", "/user/hand/right/input/a/click"},
          {"/user/hand/left/input/b/click", "/user/hand/right/input/b/click"},
-         {"/user/hand/left/input/thumbstick/y", "/user/hand/right/input/thumbstick/y"}},
+         {"/user/hand/left/input/thumbstick/y", "/user/hand/right/input/thumbstick/y"},
+         {},
+         {}},
         {"/interaction_profiles/oculus/touch_controller",
          {"/user/hand/left/input/trigger/value", "/user/hand/right/input/trigger/value",
           "/user/hand/right/input/a/click", "/user/hand/left/input/x/click"},
          {"/user/hand/right/input/b/click", "/user/hand/left/input/y/click", "/user/hand/left/input/menu/click"},
-         {"/user/hand/left/input/thumbstick/y", "/user/hand/right/input/thumbstick/y"}},
+         {"/user/hand/left/input/thumbstick/y", "/user/hand/right/input/thumbstick/y"},
+         {},
+         {}},
     };
+    if (hasFrameController)
+        bindings.push_back({"/interaction_profiles/valve/frame_controller",
+                            {"/user/hand/left/input/trigger/click", "/user/hand/right/input/trigger/click",
+                             "/user/hand/right/input/a/click"},
+                            {"/user/hand/right/input/b/click"},
+                            {"/user/hand/left/input/thumbstick/y", "/user/hand/right/input/thumbstick/y"},
+                            {"/user/hand/left/input/dpad_up/click"},
+                            {"/user/hand/left/input/dpad_down/click"}});
+
     for (auto& b : bindings) {
         std::vector<XrActionSuggestedBinding> list;
         for (auto p : b.select) list.push_back({selectAction, path(p)});
         for (auto p : b.back) list.push_back({backAction, path(p)});
         for (auto p : b.move) list.push_back({moveAction, path(p)});
+        for (auto p : b.up) list.push_back({upAction, path(p)});
+        for (auto p : b.down) list.push_back({downAction, path(p)});
         XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
         sb.interactionProfile = path(b.profile);
         sb.suggestedBindings = list.data();
@@ -801,9 +831,8 @@ void App::pollActions() {
     }
 
     if (inMenu) {
-        if (stick > 0) moveMenu(-1);  // stick up = up the list
-        if (stick < 0) moveMenu(+1);
-        if (back) moveMenu(+1);
+        if (stick > 0 || pressed(upAction)) moveMenu(-1);  // stick up = up the list
+        if (stick < 0 || pressed(downAction)) moveMenu(+1);
         if (select) {
             menuSince = now();
             activate(kItems[menuIndex]);
@@ -900,6 +929,7 @@ std::string App::itemLabel(Item it) const {
         case Item::Wash240: return "Refresh   4 hours";
         case Item::Test: return "Test fields (look for retention)";
         case Item::White60: return "White only   1 hour";
+        case Item::Noise30: return "Noise only (flicker)   30 minutes";
         case Item::Brightness:
             snprintf(buf, sizeof(buf), "Brightness: %d%%", (int)std::lround(opt.brightness * 100.0f));
             return buf;
@@ -917,6 +947,7 @@ void App::activate(Item it) {
         case Item::Wash240: startProgram(Program::Wash, 240, "Refresh, 4 hours"); break;
         case Item::Test: startProgram(Program::Test, 10, "Test fields"); break;
         case Item::White60: startProgram(Program::White, 60, "White only, 1 hour"); break;
+        case Item::Noise30: startProgram(Program::Noise, 30, "Noise only, 30 minutes"); break;
         case Item::Brightness:
             opt.brightness = opt.brightness > 0.9f ? 0.75f : opt.brightness > 0.6f ? 0.5f
                              : opt.brightness > 0.4f ? 0.25f : 1.0f;
@@ -1022,7 +1053,7 @@ void App::drawMenu() {
     drawText(t, 64, 56, 6, "VR PIXEL REFRESHER");
     fillRect(t, 64, 124, 864, 4);
 
-    const int top = 168, lineH = 58, scale = 4;
+    const int top = 168, lineH = 54, scale = 4;
     for (int i = 0; i < kItemCount; i++) {
         int y = top + i * lineH;
         if (i == menuIndex) {
@@ -1037,10 +1068,10 @@ void App::drawMenu() {
 
     pushSolid(dim);
     int y = top + kItemCount * lineH + 28;
-    drawText(t, 64, y, 3, "Stick or B: move      Trigger or A: select");
+    drawText(t, 64, y, 3, "Stick or arrows: move    Trigger or A: select");
     drawText(t, 64, y + 36, 3, "While running:  Trigger = next   B = menu");
-    drawText(t, 64, y + 88, 3, "The noise step flickers. Turn it off if you are");
-    drawText(t, 64, y + 124, 3, "sensitive to flicker. No need to wear the headset.");
+    drawText(t, 64, y + 88, 3, "Noise flickers. Avoid it, and turn the step off,");
+    drawText(t, 64, y + 124, 3, "if flicker bothers you. No need to wear the headset.");
 
     int left = (int)std::ceil(kMenuIdleSeconds - (now() - menuSince));
     char buf[64];

@@ -28,10 +28,11 @@ Run the same line again to update. Uninstall: `bash ~/.local/share/vr-pixel-refr
 | Refresh 30 minutes / 1 / 2 / 4 hours | Runs the refresh cycle for that long, then comes back to the menu |
 | Test fields | Plain grey, white, red, green, blue and black fields for spotting retention |
 | White only 1 hour | A plain white field, the pattern display makers recommend |
+| Noise only (flicker) 30 minutes | Random on/off subpixels over the whole view, like an untuned TV. Flickers strongly |
 | Brightness | 100, 75, 50 or 25 % |
 | Noise step | Leaves the flickering noise step out of the refresh cycle when off |
 
-Controls: **stick or B** moves, **trigger or A** selects. While a pattern runs, trigger or A skips to the next
+Controls: **stick or D-pad** moves, **trigger or A** selects. While a pattern runs, trigger or A skips to the next
 pattern and B goes back to the menu. A strip of text shows what is running for the first few seconds.
 The menu closes the app by itself after three idle minutes.
 
@@ -104,7 +105,8 @@ The binary and `libopenxr_loader.so.1` end up in `build/bin/` and must stay toge
 ## How it works
 
 OpenXR with Vulkan (`XR_KHR_vulkan_enable2`), no window. Each eye gets one full-screen triangle; a small fragment
-shader draws the pattern. The menu is a quad layer drawn with the same triangle and scissor rectangles, using a
+shader draws the pattern. The Steam Frame controllers are used through their own OpenXR profile
+(`XR_VALVE_frame_controller_interaction`) when the runtime offers it. The menu is a quad layer drawn with the same triangle and scissor rectangles, using a
 public-domain 8x8 bitmap font (`third_party/font8x8_basic.h`). The layer is submitted in head-locked (`VIEW`) space, so the compositor has nothing to
 reproject and the field stays glued to the display.
 
